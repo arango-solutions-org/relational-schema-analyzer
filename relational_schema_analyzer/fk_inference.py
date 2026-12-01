@@ -466,7 +466,10 @@ def _multi_column_candidate_keys(table: Table) -> list[tuple[list[str], bool]]:
 def _build_candidate_key_index(schema: Schema) -> dict[str, list[tuple[str, str, bool]]]:
     """Index tables by each single-column candidate key name.
 
-    Returns ``{key_col_name_lower: [(table_name, key_col_name, is_primary_key), ...]}``.
+    Returns ``{key_col_name_form: [(table_name, key_col_name, is_primary_key), ...]}``.
+    Each key is indexed under both of its ``_exact_name_forms``, lower-cased and
+    snake_case, so ``ProductSku`` is found as ``productsku`` and as ``product_sku``
+    (#93). A key with no case boundary has one form, indexed exactly as before.
     Generic names (``id``, ``uuid``, …) do enter the index; they are consulted only
     via the ``{prefix}_id`` patterns and never matched bare (see
     :func:`_candidates_for_column`).
@@ -474,7 +477,8 @@ def _build_candidate_key_index(schema: Schema) -> dict[str, list[tuple[str, str,
     idx: dict[str, list[tuple[str, str, bool]]] = {}
     for table_name, table in schema.tables.items():
         for col_name, is_pk in _single_column_candidate_keys(table):
-            idx.setdefault(col_name.lower(), []).append((table_name, col_name, is_pk))
+            for form in _exact_name_forms(col_name):
+                idx.setdefault(form, []).append((table_name, col_name, is_pk))
     return idx
 
 
@@ -593,10 +597,21 @@ def _candidates_for_column(
 
     # Pattern 4: the column name is itself a candidate key elsewhere (non-generic).
     if local_lower not in opts.generic_pk_names:
-        for foreign_table, foreign_col, is_pk in _within_own_copy(
-            table_name, key_index.get(local_lower, [])
-        ):
+        # #93: also by the column's snake_case form, so `ProductSku` finds a
+        # `product_sku` key. The lower-cased lookup comes first and is unchanged, so no
+        # existing match moves; the second only adds keys the first did not find.
+        key_matches = list(key_index.get(local_lower, []))
+        if snake != local_lower:
+            key_matches += [m for m in key_index.get(snake, []) if m not in key_matches]
+        for foreign_table, foreign_col, is_pk in _within_own_copy(table_name, key_matches):
             if foreign_table == table_name:
+                continue
+            if foreign_col.lower() != local_lower and (foreign_table, foreign_col) in found:
+                # Found only through a #93 snake_case form, and the name patterns
+                # already proposed it: a repeat here would take one of the column's
+                # slots and could push out a different suggestion (PR #94 review:
+                # `user_id` lost `user_profile.user_id` to a second `Users.UserId`).
+                # Matches on the same lower-cased name are left exactly as before.
                 continue
             cand = _make_candidate(
                 schema,
