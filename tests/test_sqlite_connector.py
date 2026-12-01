@@ -234,3 +234,68 @@ def test_a_file_that_is_not_a_database_fails_as_the_connector_does(tmp_path):
     path.write_text("id,name\n1,a\n")
     with pytest.raises(RuntimeError, match="Failed to read SQLite database"):
         create_connector("sqlite", str(path)).get_schema()
+
+
+# ---------------------------------------------------------------------------
+# Bulk reads (SqliteSession)
+# ---------------------------------------------------------------------------
+
+_ROWS = [
+    "INSERT INTO users (id, email, status, created_at) VALUES"
+    " (1, 'a@x.io', 'active', '2026-01-01'),"
+    " (2, 'b@x.io', NULL, '2026-02-01'),"
+    " (3, 'c@x.io', 'closed', '2026-03-01')",
+    'CREATE TABLE "odd ""name""" (v INTEGER)',
+    'INSERT INTO "odd ""name""" VALUES (7)',
+]
+
+
+def test_sqlite_can_be_bulk_read(tmp_path):
+    from relational_schema_analyzer.connectors.base import supports_bulk_read
+
+    connector = SqliteConnector(_make(tmp_path, _DDL + _ROWS))
+    assert supports_bulk_read(connector)
+    with connector.open_session() as session:
+        assert session.count_rows("users") == 3
+        assert session.count_rows("users", since_column="created_at", since_value="2026-02-01") == 2
+        rows = list(session.stream_rows("users", batch_size=2))
+        assert [r["email"] for r in rows] == ["a@x.io", "b@x.io", "c@x.io"]
+        assert rows[1] == {"id": 2, "email": "b@x.io", "status": None, "created_at": "2026-02-01"}
+        assert list(session.stream_rows('odd "name"')) == [{"v": 7}]
+
+
+def test_a_session_reads_one_snapshot(tmp_path):
+    path = _make(tmp_path, _DDL + _ROWS)
+    with SqliteConnector(path).open_session() as session:
+        assert session.count_rows("users") == 3
+        writer = sqlite3.connect(path, timeout=0.1)
+        try:
+            writer.execute("INSERT INTO users (id, email) VALUES (4, 'd@x.io')")
+            writer.commit()
+            committed = True
+        except sqlite3.OperationalError:
+            committed = False  # rollback journal: our read lock keeps the writer out
+        finally:
+            writer.close()
+        assert session.count_rows("users") == 3, committed
+    with SqliteConnector(path).open_session() as later:
+        assert later.count_rows("users") == (4 if committed else 3)
+
+
+def test_a_session_cannot_write(tmp_path):
+    with SqliteConnector(_make(tmp_path, _DDL + _ROWS)).open_session() as session:
+        with pytest.raises(sqlite3.OperationalError):
+            session.connection.execute("DELETE FROM users")
+
+
+def test_dump_table_to_csv(tmp_path):
+    with SqliteConnector(_make(tmp_path, _DDL + _ROWS)).open_session() as session:
+        out = tmp_path / "out" / "users.csv"
+        assert session.dump_table_to_csv("users", out) == 3
+        assert out.read_text().splitlines() == [
+            "id,email,status,created_at",
+            "1,a@x.io,active,2026-01-01",
+            "2,b@x.io,,2026-02-01",
+            "3,c@x.io,closed,2026-03-01",
+        ]
+        assert session.dump_table_to_csv("users", tmp_path / "n.csv", header=False) == 3

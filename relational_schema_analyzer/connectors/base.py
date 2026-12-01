@@ -88,8 +88,8 @@ class SourceConnector(Protocol):
 class BulkReadableSource(SourceConnector, Protocol):
     """A source that holds rows and can stream them, not merely describe them.
 
-    Satisfied today by Postgres, MySQL, SQL Server, Snowflake and CSV. DuckDB and
-    Databricks are real databases that *could* satisfy it and do not yet — a gap,
+    Satisfied today by Postgres, MySQL, SQL Server, Snowflake, SQLite and CSV. DuckDB
+    and Databricks are real databases that *could* satisfy it and do not yet — a gap,
     unlike the catalog sources, for which the question does not arise.
 
     Ask with :func:`supports_bulk_read` rather than ``hasattr``: it narrows the type
