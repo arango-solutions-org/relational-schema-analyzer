@@ -122,3 +122,91 @@ class TestResolutionAndDeps:
         monkeypatch.setitem(sys.modules, "yaml", None)  # force ImportError
         with pytest.raises(ImportError, match=r"\[osi\]"):
             _load_yaml(Path(_MODEL))
+
+
+# ---------------------------------------------------------------------------
+# The current Ossie layout, and physical names from source and expressions (#96)
+# ---------------------------------------------------------------------------
+
+_CURRENT = str(Path(__file__).resolve().parent / "fixtures" / "osi" / "shop_current.osi.yaml")
+
+
+def _current():
+    return create_connector("osi", _CURRENT).get_schema()
+
+
+class TestCurrentLayout:
+    def test_a_top_level_model_is_read(self):
+        assert sorted(_current().tables) == ["orders", "users"]
+
+    def test_tables_take_the_physical_name_from_source(self):
+        users = _current().tables["users"]
+        assert users.extra["osiName"] == "customer_accounts"
+        assert users.extra["osiSource"] == "shop.public.users"
+        assert users.comment == "people with an account"
+
+    def test_columns_take_the_physical_name_from_the_expression(self):
+        users = _current().tables["users"]
+        cols = {c.name: c for c in users.columns}
+        assert list(cols) == ["id", "E-mail", "created_at", "email_domain"]
+        assert cols["id"].extra == {"osiName": "customer_id"}
+        assert cols["E-mail"].extra == {"osiName": "contact_email"}  # quotes removed
+        assert cols["E-mail"].comment == "contact email"
+
+    def test_a_computed_field_is_kept_and_marked(self):
+        domain = next(c for c in _current().tables["users"].columns if c.name == "email_domain")
+        assert domain.extra["osiComputed"] is True
+        assert domain.extra["osiExpression"].startswith("SUBSTR(")
+
+    def test_a_portable_dialect_is_preferred(self):
+        orders = _current().tables["orders"]
+        assert [c.name for c in orders.columns] == ["id", "user_id", "total"]
+
+    def test_keys_and_relationships_use_physical_names(self):
+        schema = _current()
+        users, orders = schema.tables["users"], schema.tables["orders"]
+        assert users.primary_key == ["id"]
+        assert users.unique_constraints == [["E-mail"]]
+        assert next(c for c in users.columns if c.name == "E-mail").is_unique is True
+        fk = orders.foreign_keys[0]
+        assert (fk.columns, fk.foreign_table, fk.foreign_columns) == (["user_id"], "users", ["id"])
+
+    def test_datatypes_map_to_types(self):
+        cats = {c.name: c.type_category for c in _current().tables["users"].columns}
+        assert cats["id"] == "integer"
+        assert cats["created_at"] == "temporal"
+        assert cats["E-mail"] == "string"
+
+
+def test_a_dialects_expression_as_nvidia_writes_it(tmp_path):
+    model = tmp_path / "m.osi.yaml"
+    model.write_text(
+        "version: 0.2.0.dev0\nname: m\ndatasets:\n"
+        "- name: account_info\n  source: bank.main.account\n  primary_key: [account_id]\n"
+        "  fields:\n  - name: account_id\n    expression:\n      dialects:\n"
+        "      - {dialect: ANSI_SQL, expression: account_id}\n"
+        "  - name: creation_date\n    expression:\n      dialects:\n"
+        "      - {dialect: ANSI_SQL, expression: date}\n    datatype: Date\n",
+        encoding="utf-8",
+    )
+    account = OsiConnector(str(model)).get_schema().tables["account"]
+    assert [c.name for c in account.columns] == ["account_id", "date"]
+    assert account.extra["osiName"] == "account_info"
+
+
+def test_a_source_that_is_a_query_keeps_the_dataset_name(tmp_path):
+    model = tmp_path / "m.osi.yaml"
+    model.write_text(
+        "version: 0.2.0.dev0\nname: m\ndatasets:\n- name: active\n"
+        "  source: SELECT * FROM users WHERE active\n  fields:\n"
+        "  - name: id\n    expression: {sql: id}\n",
+        encoding="utf-8",
+    )
+    assert list(OsiConnector(str(model)).get_schema().tables) == ["active"]
+
+
+def test_a_document_with_no_datasets_is_an_error(tmp_path):
+    model = tmp_path / "m.osi.yaml"
+    model.write_text("version: 0.2.0.dev0\nname: m\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="no datasets"):
+        OsiConnector(str(model)).get_schema()

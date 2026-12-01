@@ -159,9 +159,11 @@ a comment rather than silently dropped — reify the association if you need the
 Sources: `postgresql`, `mysql`, `sqlserver`, `snowflake`, `duckdb`, `sqlite`, `databricks`, `csv`,
 plus two **data-catalog** sources (see `docs/DESIGN.md` §9.3.1): `dbt` (a dbt
 `manifest.json` — tests/contracts → constraints + FKs) and `osi` (an Open Semantic
-Interchange `*.osi.yaml` model — datasets/fields/primary_key/unique_keys → tables +
-constraints, `relationships` → FKs; OSI carries no column types, so types degrade to
-`temporal` for `is_time` fields and `string` otherwise). The `osi` source needs
+Interchange / Apache Ossie model, current or older layout — datasets/fields/primary_key/
+unique_keys → tables + constraints, `relationships` → FKs; tables and columns take their
+**physical** names from `source` and field expressions, keeping the model's business names
+in `extra['osiName']`; Ossie's logical `datatype` maps to a type, and without one types
+degrade to `temporal` for `is_time` fields and `string` otherwise). The `osi` source needs
 PyYAML: `pip install 'relational-schema-analyzer[osi]'`.
 
 **Declared-key overlay.** Some sources describe their tables faithfully and their *keys* not

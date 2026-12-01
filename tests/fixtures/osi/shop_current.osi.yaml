@@ -1,0 +1,49 @@
+# Ossie semantic model in the current layout (apache/ossie core-spec/ossie-schema.json):
+# one model per document, version/name/datasets at the top level, expressions as
+# {sql: ...}, logical datatypes. Business names differ from the physical ones, as in
+# NVIDIA Auto Ontology's exports (#96).
+version: "0.2.0.dev0"
+name: shop
+datasets:
+  - name: customer_accounts           # physical table: users
+    source: shop.public.users
+    description: people with an account
+    primary_key: [customer_id]
+    unique_keys:
+      - [contact_email]
+    fields:
+      - name: customer_id
+        expression: {sql: id}
+        datatype: Integer
+      - name: contact_email
+        expression: {sql: '"E-mail"'}  # a quoted physical name
+        datatype: String
+        description: contact email
+      - name: signup_time
+        expression: {sql: created_at}
+        datatype: DateTime
+      - name: email_domain            # computed: kept, and marked
+        expression: {sql: "SUBSTR(\"E-mail\", INSTR(\"E-mail\", '@') + 1)"}
+        datatype: String
+  - name: purchases                   # physical table: orders
+    source: shop.public.orders
+    primary_key: [purchase_id]
+    fields:
+      - name: purchase_id
+        expression:
+          nonportable_dialects:
+            - {dialect: SNOWFLAKE, expression: ID}
+            - {dialect: ANSI_SQL, expression: id}
+        datatype: Integer
+      - name: buyer
+        expression: {sql: user_id}
+        datatype: Integer
+      - name: amount
+        expression: {sql: total}
+        datatype: Decimal
+relationships:
+  - name: purchases_to_customers
+    from: purchases
+    to: customer_accounts
+    from_columns: [buyer]
+    to_columns: [customer_id]
