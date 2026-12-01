@@ -415,6 +415,71 @@ class TestPascalCaseExactNames:
         assert _exact_name_forms("SKUItem") == frozenset({"skuitem"})
 
 
+class TestPascalCaseColumns:
+    """A camelCase or PascalCase column is read with its case boundaries as underscores (#91).
+
+    `CustomerAccountID` lower-cased is `customeraccountid`, whose prefix never equals
+    `customer_account`, so the SQL Server norm missed snake_case tables. It now reads as
+    `customer_account_id` and scores like it, as arango-schema-analyzer scores them.
+    """
+
+    @pytest.mark.parametrize(
+        "table, column",
+        [
+            ("customer_account", "CustomerAccountID"),
+            ("order_line", "OrderLineId"),
+            ("customer_account", "customerAccountId"),
+            ("CustomerAccount", "CustomerAccountID"),
+        ],
+    )
+    def test_a_multi_word_pascal_case_column_finds_its_table(self, table, column):
+        s = _schema(
+            _tbl(table, [_INT_PK], pk=["id"]),
+            _tbl("orders", [_INT_PK, (column, "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {("orders", column, table, "id")}
+
+    def test_a_pascal_case_column_scores_like_its_snake_case_twin(self):
+        def score(column: str) -> tuple[str, float]:
+            s = _schema(
+                _tbl("customer", [_INT_PK], pk=["id"]),
+                _tbl("orders", [_INT_PK, (column, "integer", False, False)], pk=["id"]),
+            )
+            (c,) = infer_foreign_keys(s)
+            return c.method, c.confidence
+
+        assert score("CustomerID") == score("customer_id") == ("name_suffix", pytest.approx(0.85))
+
+    def test_a_table_named_without_separators_is_still_found(self):
+        # The lower-cased reading still runs, at its old weak score.
+        s = _schema(
+            _tbl("customeraccount", [_INT_PK], pk=["id"]),
+            _tbl("orders", [_INT_PK, ("CustomerAccountID", "integer", False, False)], pk=["id"]),
+        )
+        (c,) = infer_foreign_keys(s)
+        assert (c.foreign_table, c.method) == ("customeraccount", "name_no_underscore")
+
+    def test_one_target_never_takes_two_of_the_columns_slots(self):
+        # Both readings find `CustomerAccount`; only the lower-cased one finds
+        # `customeraccount`. Its score ties with the lower-cased duplicate, so without
+        # the guard the duplicate would take the last slot and push it out.
+        s = _schema(
+            _tbl("CustomerAccount", [_INT_PK], pk=["id"]),
+            _tbl("customeraccount", [_INT_PK], pk=["id"]),
+            _tbl("orders", [_INT_PK, ("CustomerAccountID", "integer", False, False)], pk=["id"]),
+        )
+        out = infer_foreign_keys(s, options=InferenceOptions(max_candidates_per_column=2))
+        assert {c.foreign_table for c in out} == {"CustomerAccount", "customeraccount"}
+
+    def test_a_snake_case_column_is_matched_exactly_as_before(self):
+        s = _schema(
+            _tbl("customers", [_INT_PK], pk=["id"]),
+            _tbl("orders", [_INT_PK, ("customer_id", "integer", False, False)], pk=["id"]),
+        )
+        (c,) = infer_foreign_keys(s)
+        assert (c.foreign_table, c.method, c.confidence) == ("customers", "name_suffix", pytest.approx(0.85))
+
+
 def _film_actor(name: str) -> Table:
     """A junction table with a composite primary key, Pagila's `film_actor` shape."""
     return _tbl(
