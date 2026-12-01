@@ -374,6 +374,28 @@ class TestCopyTwins:
         )
         assert _pairs(infer_foreign_keys(s)) == {("fact_order", "order_key", "dim_order", "order_key")}
 
+    def test_role_prefixes_never_filter_each_other(self):
+        # Were `fact_` a copy, `fact_customer` holding the key would push out
+        # `dim_customer` (#85).
+        s = _schema(
+            _keyed("dim_customer", "customer_code"),
+            _keyed("fact_customer", "customer_code"),
+            _tbl("fact_sales", [_INT_PK, ("customer_code", "integer", False, False)], pk=["id"]),
+        )
+        assert ("fact_sales", "customer_code", "dim_customer", "customer_code") in _pairs(infer_foreign_keys(s))
+
+    def test_a_shared_table_survives_beside_the_own_copy_match(self):
+        # Only the *other copy's* match is dropped; a table outside every copy stays (#85).
+        s = _schema(
+            _keyed("old_rental", "rental_id"),
+            _keyed("new_rental", "rental_id"),
+            _keyed("rental_archive", "rental_id"),
+            _tbl("old_payment", [_INT_PK, ("rental_id", "integer", False, False)], pk=["id"]),
+        )
+        found = {foreign for _, _, foreign, _ in _pairs(infer_foreign_keys(s))}
+        assert {"old_rental", "rental_archive"} <= found
+        assert "new_rental" not in found
+
     def test_pipeline_layers_are_copies(self):
         # `stg_` is a copy of `raw_`: their composite twins must not link either.
         s = _schema(_film_actor("raw_film_actor"), _film_actor("stg_film_actor"))
