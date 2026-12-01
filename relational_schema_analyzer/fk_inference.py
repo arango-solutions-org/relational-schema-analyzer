@@ -540,39 +540,56 @@ def _candidates_for_column(
     local_lower = col.name.lower()
 
     # Pattern 1 / 2: {prefix}_id, {prefix}id, {prefix}_{keycol}
-    prefix_matches = _split_prefix(local_lower)
-    for prefix, suffix, method, base_conf in prefix_matches:
-        for foreign_table, foreign_col, is_pk, table_prefix in _candidate_tables_for_prefix(
-            schema, prefix, table_name
-        ):
-            if foreign_table == table_name:
-                continue
-            if suffix and suffix != foreign_col.lower():
-                # e.g. pattern `{prefix}_{keycol}` wants suffix == the key's name.
-                continue
-            penalty = (0.0 if is_pk else _UNIQUE_TARGET_PENALTY) + (
-                0.0 if table_prefix is None else _PREFIXED_TABLE_PENALTY
-            )
-            cand = _make_candidate(
-                schema,
-                table_name,
-                [col.name],
-                foreign_table,
-                [foreign_col],
-                method=method,
-                base_confidence=base_conf - penalty,
-                evidence=[
-                    f"name pattern '{col.name}' → {foreign_table}.{foreign_col}"
-                    + ("" if is_pk else " (UNIQUE column, not the primary key)")
-                    + (
-                        ""
-                        if table_prefix is None
-                        else f" (matched after removing table-name prefix '{table_prefix}_')"
-                    )
-                ],
-            )
-            if cand is not None:
-                candidates.append(cand)
+    #
+    # #91: a camelCase or PascalCase column is read with its case boundaries as
+    # underscores first — `CustomerAccountID` as `customer_account_id` — and scores as
+    # that snake_case name would, as arango-schema-analyzer scores them. Lower-cased
+    # alone it is `customeraccountid`, whose prefix never equals `customer_account`. The
+    # lower-cased reading still runs after it, for tables named without separators
+    # (`customeraccount`), but only adds targets the snake_case reading did not find, so
+    # one target never takes two of the column's `max_candidates_per_column` slots. A
+    # column with no case boundary has one reading, and is matched exactly as before.
+    snake = _CAMEL_BOUNDARY.sub("_", col.name).lower()
+    readings = [_split_prefix(snake), _split_prefix(local_lower)] if snake != local_lower else [
+        _split_prefix(local_lower)
+    ]
+    found: set[tuple[str, str]] = set()
+    for prefix_matches in readings:
+        found_in_reading: set[tuple[str, str]] = set()
+        for prefix, suffix, method, base_conf in prefix_matches:
+            for foreign_table, foreign_col, is_pk, table_prefix in _candidate_tables_for_prefix(
+                schema, prefix, table_name
+            ):
+                if foreign_table == table_name or (foreign_table, foreign_col) in found:
+                    continue
+                if suffix and suffix != foreign_col.lower():
+                    # e.g. pattern `{prefix}_{keycol}` wants suffix == the key's name.
+                    continue
+                penalty = (0.0 if is_pk else _UNIQUE_TARGET_PENALTY) + (
+                    0.0 if table_prefix is None else _PREFIXED_TABLE_PENALTY
+                )
+                cand = _make_candidate(
+                    schema,
+                    table_name,
+                    [col.name],
+                    foreign_table,
+                    [foreign_col],
+                    method=method,
+                    base_confidence=base_conf - penalty,
+                    evidence=[
+                        f"name pattern '{col.name}' → {foreign_table}.{foreign_col}"
+                        + ("" if is_pk else " (UNIQUE column, not the primary key)")
+                        + (
+                            ""
+                            if table_prefix is None
+                            else f" (matched after removing table-name prefix '{table_prefix}_')"
+                        )
+                    ],
+                )
+                if cand is not None:
+                    candidates.append(cand)
+                    found_in_reading.add((foreign_table, foreign_col))
+        found |= found_in_reading
 
     # Pattern 4: the column name is itself a candidate key elsewhere (non-generic).
     if local_lower not in opts.generic_pk_names:
