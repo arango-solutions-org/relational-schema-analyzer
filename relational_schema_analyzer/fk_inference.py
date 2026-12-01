@@ -714,6 +714,21 @@ def _camel_case_prefix(table_name: str) -> Optional[tuple[str, str]]:
 _CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 
 
+@functools.lru_cache(maxsize=65536)
+def _exact_name_forms(table_name: str) -> frozenset[str]:
+    """The forms a table's whole name is matched in: lower-cased, and snake_case (#88).
+
+    ``CustomerAccount`` is compared as ``customeraccount`` and as ``customer_account``,
+    so ``customer_account_id`` finds it. Before #88 only the lower-cased form was tried,
+    and a multi-word PascalCase table never matched a snake_case column. A name with no
+    case boundary (``customers``, ``CUSTOMERS``) has one form, unchanged.
+
+    Cached for the same reason as ``_table_name_prefix``: it is asked for every table on
+    every column's name pattern.
+    """
+    return frozenset({table_name.lower(), _CAMEL_BOUNDARY.sub("_", table_name).lower()})
+
+
 # ── Copies of one schema (#81) ──────────────────────────────────────
 
 #: Prefixes that mark a *copy* of the same tables: a migration's ``old_``/``new_``,
@@ -767,8 +782,12 @@ def _candidate_tables_for_prefix(
 
     The name is tried in three steps, and the first that finds a table wins (#79):
 
-    1. **Exactly** — ``customer_id`` → ``customer`` / ``customers``. Unchanged, so no
-       schema that already got an answer gets a different one.
+    1. **Exactly** — ``customer_id`` → ``customer`` / ``customers``, and
+       ``customer_account_id`` → ``CustomerAccount`` (#88, ``_exact_name_forms``). A
+       lower-case or all-capitals name matches as it always did. The one answer that can
+       change: a column that used to fall through to a prefixed table only because a
+       multi-word PascalCase table was invisible now finds that table, as an exact name
+       should.
     2. **With the source table's own prefix** — ``old_rooms.hotel_id`` →
        ``old_hotels``, never ``new_hotels``. A copy of a schema refers within itself.
     3. **With any known prefix** — ``fact_sales.customer_id`` → ``dim_customer``. A
@@ -787,7 +806,7 @@ def _candidate_tables_for_prefix(
     exact: list[str] = []
     prefixed: list[tuple[str, str]] = []  # (table_name, its prefix)
     for table_name in schema.tables:
-        if table_name.lower() in target_names:
+        if not _exact_name_forms(table_name).isdisjoint(target_names):
             exact.append(table_name)
             continue
         split = _table_name_prefix(table_name)
