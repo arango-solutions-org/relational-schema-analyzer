@@ -312,6 +312,49 @@ class TestPrefixedTableNames:
         )
         assert infer_foreign_keys(s) == []
 
+    # camelCase / PascalCase prefixes, as legacy SQL Server and Access schemas write them (#83).
+
+    @pytest.mark.parametrize(
+        "target, source, column",
+        [
+            ("tblCustomer", "tblOrders", "customer_id"),
+            ("dimCustomer", "factSales", "customer_id"),
+            ("DimCustomer", "FactSales", "customer_id"),
+            # Split after `dim`, not at the last capital.
+            ("dimCustomerAccount", "factSales", "customer_account_id"),
+        ],
+    )
+    def test_camel_case_prefixes_are_recognised(self, target, source, column):
+        s = _schema(
+            _tbl(target, [_INT_PK], pk=["id"]),
+            _tbl(source, [_INT_PK, (column, "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {(source, column, target, "id")}
+
+    def test_a_pascal_case_version_prefix_splits_at_its_digit(self):
+        # `V2` holds no lower-case letter, but the digit already ends it.
+        s = _schema(
+            _tbl("V1Hotels", [_INT_PK], pk=["id"]),
+            _tbl("V2Hotels", [_INT_PK], pk=["id"]),
+            _tbl("V2Rooms", [_INT_PK, ("hotel_id", "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {("V2Rooms", "hotel_id", "V2Hotels", "id")}
+
+    @pytest.mark.parametrize("name", ["newsItems", "NEWSLETTERS", "dimension", "Newcomers", "OLDHotels", "tblx"])
+    def test_names_that_only_start_like_a_prefix_are_not_split(self, name):
+        from relational_schema_analyzer.fk_inference import _table_name_prefix
+
+        assert _table_name_prefix(name) is None
+
+    def test_camel_case_copies_stay_in_their_own_copy(self):
+        # The copy rule (#81) reads the same prefixes, so camelCase copies count there too.
+        s = _schema(
+            _keyed("oldRental", "rental_id"),
+            _keyed("newRental", "rental_id"),
+            _tbl("oldPayment", [_INT_PK, ("rental_id", "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {("oldPayment", "rental_id", "oldRental", "rental_id")}
+
 
 def _film_actor(name: str) -> Table:
     """A junction table with a composite primary key, Pagila's `film_actor` shape."""
