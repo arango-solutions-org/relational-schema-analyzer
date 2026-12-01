@@ -49,7 +49,8 @@ patterns:
 
 Patterns 1–3 look for the target table by exact name first. Only when none exists
 do they accept one behind a known table-name prefix (``dim_customer``,
-``old_hotels``), preferring the source table's own prefix, at ``-0.1`` (#79).
+``old_hotels``, or camelCase ``tblCustomer`` per #83), preferring the source table's own
+prefix, at ``-0.1`` (#79).
 
 Each match is filtered by JSON-level type compatibility
 (``pg_type_to_json_type`` shared between PG and Snowflake). Confidence
@@ -98,6 +99,7 @@ way are recorded in ``docs/DESIGN-ADDENDUM-denormalization.md``.
 
 from __future__ import annotations
 
+import functools
 import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal, Optional, Sequence, TypeVar, cast
@@ -654,14 +656,62 @@ _REFERENCE_TABLE_PREFIXES = frozenset({"dim", "ref", "lkp"})
 _PREFIXED_TABLE_PENALTY = 0.1
 
 
+@functools.lru_cache(maxsize=65536)
 def _table_name_prefix(table_name: str) -> Optional[tuple[str, str]]:
-    """Split ``dim_customer`` into ``("dim", "customer")``; ``None`` without a known prefix."""
+    """Split ``dim_customer`` or ``tblCustomer`` into ``(prefix, rest)``, both lower-cased.
+
+    ``None`` without a known prefix.
+
+    Cached: the target lookup asks this for every table on every column's name pattern,
+    so on 600 tables × 20 columns the uncached camelCase fallback made inference 5–7×
+    slower than before it (PR #89 review). The answer depends on the name alone, and
+    the bound keeps a long-running process (the MCP server) from growing it forever.
+    """
     head, sep, rest = table_name.lower().partition("_")
-    if not sep or not rest:
-        return None
-    if head in _TABLE_NAME_PREFIXES or _VERSION_PREFIX.fullmatch(head):
+    if sep and rest and (head in _TABLE_NAME_PREFIXES or _VERSION_PREFIX.fullmatch(head)):
         return head, rest
+    return _camel_case_prefix(table_name)
+
+
+#: A numbered copy's prefix at the start of a camelCase name: ``v2`` in ``v2Rooms``.
+_VERSION_HEAD = re.compile(r"[vV]\d+")
+
+
+def _camel_case_prefix(table_name: str) -> Optional[tuple[str, str]]:
+    """A known prefix run into a camelCase or PascalCase name (#83).
+
+    Legacy SQL Server and Access schemas write ``tblCustomer`` rather than
+    ``tbl_customer``; ``dimCustomer``, ``DimCustomer`` and ``V2Rooms`` split the same way.
+    The name must go on with a capital, so ``dimension``, ``newsItems`` and ``Newcomers``
+    stay whole. A word prefix must also hold a lower-case letter, because an all-capitals
+    name has no case boundary at all: ``NEWSLETTERS`` is not ``NEW`` + ``SLETTERS``, and
+    ``OLDHotels`` stays whole too. A version prefix needs no such letter, since its digit
+    already ends it. Candidates are tried longest first: no prefix in today's list starts
+    another, so at most one can match, but the order stays fixed (the list is a set) if
+    such a prefix is ever added.
+
+    The same rule as arango-schema-analyzer's ``_camel_prefix`` (its PRs #83 and #85),
+    so the two engines read these names the same way. One difference: the rest comes back
+    in snake_case (``CustomerAccount`` → ``customer_account``), because RSA compares it
+    with names derived from snake_case columns, underscores included; ASA strips
+    separators before comparing, so it never needed this.
+    """
+    lowered = table_name.lower()
+    heads = [p for p in _TABLE_NAME_PREFIXES if lowered.startswith(p)]
+    version = _VERSION_HEAD.match(table_name)
+    if version:
+        heads.append(version.group(0))
+    for head in sorted(heads, key=len, reverse=True):
+        n = len(head)
+        rest = table_name[n:]
+        is_version = _VERSION_HEAD.fullmatch(table_name[:n]) is not None
+        if rest[:1].isupper() and (is_version or any(ch.islower() for ch in table_name[:n])):
+            return table_name[:n].lower(), _CAMEL_BOUNDARY.sub("_", rest).lower()
     return None
+
+
+#: A lower-case letter or digit followed by a capital: where camelCase would put ``_``.
+_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 
 
 # ── Copies of one schema (#81) ──────────────────────────────────────
