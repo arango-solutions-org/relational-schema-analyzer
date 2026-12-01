@@ -574,7 +574,9 @@ def _candidates_for_column(
 
     # Pattern 4: the column name is itself a candidate key elsewhere (non-generic).
     if local_lower not in opts.generic_pk_names:
-        for foreign_table, foreign_col, is_pk in key_index.get(local_lower, []):
+        for foreign_table, foreign_col, is_pk in _within_own_copy(
+            table_name, key_index.get(local_lower, [])
+        ):
             if foreign_table == table_name:
                 continue
             cand = _make_candidate(
@@ -660,6 +662,46 @@ def _table_name_prefix(table_name: str) -> Optional[tuple[str, str]]:
     if head in _TABLE_NAME_PREFIXES or _VERSION_PREFIX.fullmatch(head):
         return head, rest
     return None
+
+
+# ── Copies of one schema (#81) ──────────────────────────────────────
+
+#: Prefixes that mark a *copy* of the same tables: a migration's ``old_``/``new_``,
+#: ``legacy_``, numbered ``v1_``/``v2_`` (see ``_VERSION_PREFIX``), and the pipeline layers
+#: ``stg_``/``raw_``/``src_``, each a copy of the data before it. Listed explicitly, so a
+#: prefix added to ``_TABLE_NAME_PREFIXES`` later is *not* a copy until someone says so:
+#: treating tables as copies removes suggestions, so the safe default is not to.
+_COPY_PREFIXES = frozenset({"old", "new", "legacy", "stg", "raw", "src"})
+#: Prefixes that mark a role, not a copy: a ``dim_`` and a ``fact_`` table are different
+#: tables by design, and ``tbl_`` marks nothing at all. Every prefix in
+#: ``_TABLE_NAME_PREFIXES`` is in exactly one of the two sets (a test checks it).
+_ROLE_PREFIXES = frozenset({"dim", "fact", "fct", "ref", "lkp", "tbl"})
+
+
+def _copy_of(table_name: str) -> Optional[str]:
+    """The copy ``table_name`` belongs to (``"old"`` for ``old_rental``), or ``None``."""
+    split = _table_name_prefix(table_name)
+    if split is None:
+        return None
+    prefix = split[0]
+    return prefix if prefix in _COPY_PREFIXES or _VERSION_PREFIX.fullmatch(prefix) else None
+
+
+def _within_own_copy(
+    source_table: str, matches: list[tuple[str, str, bool]]
+) -> list[tuple[str, str, bool]]:
+    """Key-name matches, without other copies' tables when the source's copy has one (#81).
+
+    ``old_payment.rental_id`` matches the key of ``old_rental`` and of ``new_rental``
+    equally; the name gives no reason to cross into the other copy, so only ``old_rental``
+    stays. A match only another copy has is kept: ``new_hotel_xref.old_hotel_code``, a key
+    that only ``old_hotels`` holds, is a migration mapping saying which copy it means. A
+    table outside every copy is never dropped.
+    """
+    own = _copy_of(source_table)
+    if own is None or not any(_copy_of(t) == own for t, _, _ in matches):
+        return matches
+    return [m for m in matches if _copy_of(m[0]) in (own, None)]
 
 
 def _candidate_tables_for_prefix(
@@ -833,17 +875,37 @@ def _find_composite_candidates(
         for name, tbl in schema.tables.items()
         for key_names, is_pk in _multi_column_candidate_keys(tbl)
     ]
+    # #81: which multi-column keys each copy holds, to tell a twin from a real reference.
+    keys_by_copy: dict[str, set[frozenset[str]]] = {}
+    for name, _, key_names, _ in targets:
+        copy = _copy_of(name)
+        if copy is not None:
+            keys_by_copy.setdefault(copy, set()).add(frozenset(k.lower() for k in key_names))
+
     for foreign_table, foreign, key_names, is_pk in targets:
         maybe_pk_cols = [_find_col(foreign, k) for k in key_names]
         if any(pc is None for pc in maybe_pk_cols):
             continue
         pk_cols = cast("list[Column]", maybe_pk_cols)
+        foreign_copy = _copy_of(foreign_table)
+        key_signature = frozenset(k.lower() for k in key_names)
 
         for local_table, local in schema.tables.items():
             if local_table == foreign_table:
                 continue
             if _same_partition_family(schema, local_table, foreign_table):
                 continue  # a parent and its partition are the same table
+            local_copy = _copy_of(local_table)
+            if (
+                local_copy is not None
+                and foreign_copy is not None
+                and local_copy != foreign_copy
+                and key_signature in keys_by_copy.get(local_copy, set())
+            ):
+                # #81: the local table's own copy holds this same key — often the local
+                # table itself, as `new_film_actor` does against `old_film_actor` — so
+                # reaching into the other copy is matching a table against its twin.
+                continue
             local_pk_set = set(local.primary_key)
             # Require every PK column name to be present in the local
             # table as a non-PK-only column (it may still participate

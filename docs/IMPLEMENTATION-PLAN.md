@@ -868,15 +868,21 @@ Planned next:
      **open.** Self-references (`reports_to`, `parent_id`). Their safeguard is on the issue:
      accept one only when the name says so, never on value overlap alone.
   2. [#79](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/79) —
-     **in review as [#82](https://github.com/arango-solutions-org/relational-schema-analyzer/pull/82).**
-     Targets whose table name has
+     **merged in [#82](https://github.com/arango-solutions-org/relational-schema-analyzer/pull/82),
+     for 0.17.0.** Targets whose table name has
      a prefix (`dim_customer`, `OLD_HOTELS`). On the corpus with prefixed tables and `id`
      keys it takes recall from 0 of 63 to 57 of 63; the unprefixed corpus does not move.
-     Measuring it found [#81](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/81):
-     the multi-column and key-name passes link a table to its twin in another copy.
-     The arango-schema-analyzer port is
-     [arango-schema-analyzer#82](https://github.com/arango-solutions-org/arango-schema-analyzer/issues/82),
-     to start once this merges.
+     Ported to arango-schema-analyzer in
+     [arango-schema-analyzer#83](https://github.com/arango-solutions-org/arango-schema-analyzer/pull/83),
+     which also reads camelCase prefixes (`dimCustomer`); RSA's
+     [#83](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/83) can adopt that rule.
+     - [#81](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/81) —
+       **in review as [#84](https://github.com/arango-solutions-org/relational-schema-analyzer/pull/84).**
+       Found by measuring #79: the multi-column and key-name passes linked a table to its
+       twin in another copy. On a two-copy Pagila, wrong links drop from 144 to 8; correct
+       links and every single-copy score are unchanged. The arango-schema-analyzer port is
+       [arango-schema-analyzer#84](https://github.com/arango-solutions-org/arango-schema-analyzer/issues/84),
+       to start once this merges.
   3. [#80](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/80) —
      **open.** Keys named for their role (`created_by`, `owner`). Needs a search that starts
      from values. The largest of the three and the one most likely to match by coincidence,
