@@ -313,6 +313,73 @@ class TestPrefixedTableNames:
         assert infer_foreign_keys(s) == []
 
 
+def _film_actor(name: str) -> Table:
+    """A junction table with a composite primary key, Pagila's `film_actor` shape."""
+    return _tbl(
+        name,
+        [("actor_id", "integer", False, True), ("film_id", "integer", False, True)],
+        pk=["actor_id", "film_id"],
+    )
+
+
+def _keyed(name: str, key: str) -> Table:
+    return _tbl(name, [(key, "integer", False, True)], pk=[key])
+
+
+class TestCopyTwins:
+    """A copy of a schema refers within itself (#81).
+
+    With an `old_` and a `new_` copy in one schema, the passes that ignore table names
+    linked each table to its own twin in the other copy: 136 such links on a two-copy
+    Pagila, every one wrong.
+    """
+
+    def test_a_composite_key_is_not_matched_against_its_twin(self):
+        s = _schema(_film_actor("old_film_actor"), _film_actor("new_film_actor"))
+        assert not any(c.method == "composite" for c in infer_foreign_keys(s))
+
+    def test_a_key_name_match_stays_in_its_own_copy(self):
+        # `old_payment.rental_id` matches the key of both rental tables by name.
+        s = _schema(
+            _keyed("old_rental", "rental_id"),
+            _keyed("new_rental", "rental_id"),
+            _tbl("old_payment", [_INT_PK, ("rental_id", "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {("old_payment", "rental_id", "old_rental", "rental_id")}
+
+    def test_a_shared_table_stays_open_to_every_copy(self):
+        s = _schema(
+            _keyed("store", "store_id"),
+            _tbl("old_staff", [_INT_PK, ("store_id", "integer", False, False)], pk=["id"]),
+            _tbl("new_staff", [_INT_PK, ("store_id", "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {
+            ("old_staff", "store_id", "store", "store_id"),
+            ("new_staff", "store_id", "store", "store_id"),
+        }
+
+    def test_the_other_copys_table_is_used_when_this_copy_has_none(self):
+        s = _schema(
+            _keyed("new_rental", "rental_id"),
+            _tbl("old_payment", [_INT_PK, ("rental_id", "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {("old_payment", "rental_id", "new_rental", "rental_id")}
+
+    def test_a_role_prefix_is_not_a_copy(self):
+        # `fact_order` existing says nothing against `fact_order.order_key → dim_order`:
+        # a fact pointing at its dimension, not a twin.
+        s = _schema(
+            _keyed("dim_order", "order_key"),
+            _tbl("fact_order", [_INT_PK, ("order_key", "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {("fact_order", "order_key", "dim_order", "order_key")}
+
+    def test_pipeline_layers_are_copies(self):
+        # `stg_` is a copy of `raw_`: their composite twins must not link either.
+        s = _schema(_film_actor("raw_film_actor"), _film_actor("stg_film_actor"))
+        assert not any(c.method == "composite" for c in infer_foreign_keys(s))
+
+
 def _keyed_tbl(
     name: str,
     cols: list[tuple[str, str, bool, bool]],

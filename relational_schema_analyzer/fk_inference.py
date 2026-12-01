@@ -335,6 +335,7 @@ def infer_foreign_keys(
     opts = options or InferenceOptions()
 
     key_index = _build_candidate_key_index(schema)
+    table_names = frozenset(name.lower() for name in schema.tables)
     declared_index = _build_declared_fk_index(schema)
 
     single: list[InferredForeignKey] = []
@@ -355,13 +356,14 @@ def infer_foreign_keys(
                     col,
                     key_index,
                     opts,
+                    table_names,
                 )
             )
 
     # Composite pass: group single-column candidates sharing (table, foreign_table)
     composite: list[InferredForeignKey] = []
     if opts.allow_composite:
-        composite = _find_composite_candidates(schema, declared_index)
+        composite = _find_composite_candidates(schema, declared_index, table_names)
 
     # Sampler pass: adjust confidence on every candidate we still have.
     all_candidates = single + composite
@@ -532,6 +534,7 @@ def _candidates_for_column(
     col: Column,
     key_index: dict[str, list[tuple[str, str, bool]]],
     opts: InferenceOptions,
+    table_names: frozenset[str],
 ) -> list[InferredForeignKey]:
     """Produce single-column FK candidates that column ``col`` could be."""
     candidates: list[InferredForeignKey] = []
@@ -553,6 +556,7 @@ def _candidates_for_column(
             )
             cand = _make_candidate(
                 schema,
+                table_names,
                 table_name,
                 [col.name],
                 foreign_table,
@@ -579,6 +583,7 @@ def _candidates_for_column(
                 continue
             cand = _make_candidate(
                 schema,
+                table_names,
                 table_name,
                 [col.name],
                 foreign_table,
@@ -662,6 +667,44 @@ def _table_name_prefix(table_name: str) -> Optional[tuple[str, str]]:
     return None
 
 
+def _crosses_copies(table_names: frozenset[str], source: str, target: str) -> bool:
+    """Is ``target`` another copy's version of a table the source's own copy has? (#81)
+
+    ``new_film_actor → old_film_actor`` is a table matched against its own twin, and
+    ``new_rental → old_customer`` reaches into the other copy although ``new_customer``
+    exists. Both are wrong: a copy of a schema refers within itself.
+
+    Only that is refused. When the source's copy has no table of that name, the other
+    copy's is the only one there is (``old_rooms → new_hotels`` with no ``old_hotels``),
+    and a table outside every copy — a shared ``dim_date``, an unprefixed ``customers`` —
+    stays open to all of them. The same rule as NVIDIA Auto Ontology's
+    ``_Families.crosses``, with the copies told apart by #79's fixed prefix list.
+
+    Only *copy* prefixes count (``old``, ``new``, ``legacy``, ``v1``…, and the pipeline
+    layers ``stg``/``raw``/``src``, each a copy of the data before it). A role prefix is
+    not a copy: ``fact_order → dim_order`` is a fact pointing at its dimension, and
+    ``fact_order`` existing says nothing against it.
+
+    ``table_names`` is every table name in the schema, lower-cased, built once per run.
+    """
+    source_split = _table_name_prefix(source)
+    target_split = _table_name_prefix(target)
+    if source_split is None or target_split is None or source_split[0] == target_split[0]:
+        return False
+    if not (_is_copy_prefix(source_split[0]) and _is_copy_prefix(target_split[0])):
+        return False
+    return f"{source_split[0]}_{target_split[1]}" in table_names
+
+
+#: Table-name prefixes that mark a role, not a copy (#81): a ``dim_`` and a ``fact_`` table
+#: are different tables by design, and ``tbl_`` marks nothing at all.
+_ROLE_PREFIXES = frozenset({"dim", "fact", "fct", "ref", "lkp", "tbl"})
+
+
+def _is_copy_prefix(prefix: str) -> bool:
+    return prefix not in _ROLE_PREFIXES
+
+
 def _candidate_tables_for_prefix(
     schema: Schema, prefix: str, source_table: str
 ) -> list[tuple[str, str, bool, Optional[str]]]:
@@ -726,6 +769,7 @@ from .naming import singularize as _singularize  # noqa: E402
 
 def _make_candidate(
     schema: Schema,
+    table_names: frozenset[str],
     table: str,
     columns: list[str],
     foreign_table: str,
@@ -746,6 +790,8 @@ def _make_candidate(
         return None
     if _same_partition_family(schema, table, foreign_table):
         return None  # the same table twice; see _partition_family
+    if _crosses_copies(table_names, table, foreign_table):
+        return None  # the other copy's twin; see _crosses_copies (#81)
 
     confidence = base_confidence
     details = list(evidence)
@@ -807,6 +853,7 @@ def _types_compatible(a: Column, b: Column) -> bool:
 def _find_composite_candidates(
     schema: Schema,
     declared_index: dict[str, set[tuple[str, ...]]],
+    table_names: frozenset[str],
 ) -> list[InferredForeignKey]:
     """Directly scan the schema for composite FK candidates.
 
@@ -844,6 +891,8 @@ def _find_composite_candidates(
                 continue
             if _same_partition_family(schema, local_table, foreign_table):
                 continue  # a parent and its partition are the same table
+            if _crosses_copies(table_names, local_table, foreign_table):
+                continue  # the other copy's twin (#81)
             local_pk_set = set(local.primary_key)
             # Require every PK column name to be present in the local
             # table as a non-PK-only column (it may still participate
