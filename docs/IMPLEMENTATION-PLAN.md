@@ -874,6 +874,9 @@ Planned next:
      keys it takes recall from 0 of 63 to 57 of 63; the unprefixed corpus does not move.
      Measuring it found [#81](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/81):
      the multi-column and key-name passes link a table to its twin in another copy.
+     The arango-schema-analyzer port is
+     [arango-schema-analyzer#82](https://github.com/arango-solutions-org/arango-schema-analyzer/issues/82),
+     to start once this merges.
   3. [#80](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/80) —
      **open.** Keys named for their role (`created_by`, `owner`). Needs a search that starts
      from values. The largest of the three and the one most likely to match by coincidence,
