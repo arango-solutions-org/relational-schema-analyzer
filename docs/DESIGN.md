@@ -432,9 +432,14 @@ cleanly. Priority order by fit:
    draft `0.2.0.dev0`). Its structural constructs map cleanly: `datasets` → tables (`source`
    `db.schema.table` → schema_name + `extra.osiSource`), `fields` → columns, `primary_key`
    → PK, `unique_keys` → unique constraints, and `relationships` (many-to-one) → **foreign
-   keys**; descriptions → comments. **Caveat:** OSI fields carry *no SQL type* (only a
-   per-dialect `expression` + `dimension.is_time`), so types degrade to `temporal` (is_time)
-   / `string` — a consumer needing precise types should introspect the warehouse directly.
+   keys**; descriptions → comments. Both layouts are read: one model at the top level
+   (current) and a `semantic_model:` list (older). **Names (#96):** dataset and field names
+   are often business names, so a table takes its physical name from the last part of
+   `source` and a column from its field's expression when that is a bare column; the model's
+   name is kept in `extra.osiName`, and a field whose expression is not a bare column is kept
+   under its own name with `extra.osiComputed`. **Types:** a field's logical `datatype`
+   (`Integer`, `DateTime`, ...) maps to a type; without one, types degrade to `temporal`
+   (is_time) / `string` — a consumer needing precise types should introspect the warehouse.
    Model-level `metrics` are aggregate expressions, not physical columns, so they are
    ignored. Pure YAML artifact — no live system; needs PyYAML (`[osi]` extra).
 3. **AWS Glue / Hive Metastore** — ubiquitous lakehouse catalogs (tables/columns/types/
