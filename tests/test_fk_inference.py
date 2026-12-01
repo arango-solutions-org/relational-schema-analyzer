@@ -198,6 +198,107 @@ class TestNameHeuristic:
 # ── Candidate-key targets (surrogate PK + natural key) ─────────────
 
 
+def _pairs(out: list[InferredForeignKey]) -> set[tuple[str, str, str, str]]:
+    return {(c.table, c.columns[0], c.foreign_table, c.foreign_columns[0]) for c in out}
+
+
+_INT_PK = ("id", "integer", False, True)
+
+
+class TestPrefixedTableNames:
+    """Targets whose table name carries a role or copy prefix (#79).
+
+    Before this, ``fact_sales.customer_id`` found nothing in a schema whose customer
+    table is ``dim_customer``: name matching required the whole table name.
+    """
+
+    def test_star_schema_dimension_is_found(self):
+        s = _schema(
+            _tbl("dim_customer", [("customer_key", "integer", False, True)], pk=["customer_key"]),
+            _tbl("fact_sales", [_INT_PK, ("customer_id", "integer", False, False)], pk=["id"]),
+        )
+        out = infer_foreign_keys(s)
+        assert _pairs(out) == {("fact_sales", "customer_id", "dim_customer", "customer_key")}
+        assert "table-name prefix 'dim_'" in out[0].evidence[0]
+
+    def test_prefix_match_scores_below_the_same_exact_match(self):
+        exact = infer_foreign_keys(_schema(
+            _tbl("customers", [_INT_PK], pk=["id"]),
+            _tbl("orders", [_INT_PK, ("customer_id", "integer", False, False)], pk=["id"]),
+        ))
+        prefixed = infer_foreign_keys(_schema(
+            _tbl("dim_customers", [_INT_PK], pk=["id"]),
+            _tbl("orders", [_INT_PK, ("customer_id", "integer", False, False)], pk=["id"]),
+        ))
+        assert prefixed[0].confidence == pytest.approx(exact[0].confidence - 0.1)
+
+    def test_a_copy_refers_within_itself(self):
+        # OLD_ROOMS.hotel_id means OLD_HOTELS, never NEW_HOTELS. Upper case on purpose:
+        # migrated warehouses are where these copies live.
+        s = _schema(
+            _tbl("OLD_HOTELS", [_INT_PK], pk=["id"]),
+            _tbl("NEW_HOTELS", [_INT_PK], pk=["id"]),
+            _tbl("OLD_ROOMS", [_INT_PK, ("hotel_id", "integer", False, False)], pk=["id"]),
+            _tbl("NEW_ROOMS", [_INT_PK, ("hotel_id", "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {
+            ("OLD_ROOMS", "hotel_id", "OLD_HOTELS", "id"),
+            ("NEW_ROOMS", "hotel_id", "NEW_HOTELS", "id"),
+        }
+
+    def test_numbered_copies_are_prefixes_too(self):
+        s = _schema(
+            _tbl("v1_hotels", [_INT_PK], pk=["id"]),
+            _tbl("v2_hotels", [_INT_PK], pk=["id"]),
+            _tbl("v2_rooms", [_INT_PK, ("hotel_id", "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {("v2_rooms", "hotel_id", "v2_hotels", "id")}
+
+    def test_an_unprefixed_source_gets_every_copy_since_nothing_says_which(self):
+        s = _schema(
+            _tbl("old_hotels", [_INT_PK], pk=["id"]),
+            _tbl("new_hotels", [_INT_PK], pk=["id"]),
+            _tbl("bookings", [_INT_PK, ("hotel_id", "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {
+            ("bookings", "hotel_id", "old_hotels", "id"),
+            ("bookings", "hotel_id", "new_hotels", "id"),
+        }
+
+    def test_a_copy_without_its_own_twin_uses_the_one_there_is(self):
+        # old_rooms has no old_hotels, so new_hotels is the only hotels table.
+        s = _schema(
+            _tbl("new_hotels", [_INT_PK], pk=["id"]),
+            _tbl("old_rooms", [_INT_PK, ("hotel_id", "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {("old_rooms", "hotel_id", "new_hotels", "id")}
+
+    def test_an_exact_name_still_wins_over_a_prefixed_one(self):
+        # Existing answers must not change: with `customers` present, `stg_customers`
+        # is not proposed at all.
+        s = _schema(
+            _tbl("customers", [_INT_PK], pk=["id"]),
+            _tbl("stg_customers", [_INT_PK], pk=["id"]),
+            _tbl("orders", [_INT_PK, ("customer_id", "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {("orders", "customer_id", "customers", "id")}
+
+    def test_an_ordinary_first_word_is_not_a_prefix(self):
+        # `order_products` is not an `order_` copy of `products`.
+        s = _schema(
+            _tbl("order_products", [_INT_PK], pk=["id"]),
+            _tbl("order_items", [_INT_PK, ("product_id", "integer", False, False)], pk=["id"]),
+        )
+        assert infer_foreign_keys(s) == []
+
+    def test_type_check_still_applies_to_a_prefixed_target(self):
+        s = _schema(
+            _tbl("dim_customer", [("customer_key", "text", False, True)], pk=["customer_key"]),
+            _tbl("fact_sales", [_INT_PK, ("customer_id", "integer", False, False)], pk=["id"]),
+        )
+        assert infer_foreign_keys(s) == []
+
+
 def _keyed_tbl(
     name: str,
     cols: list[tuple[str, str, bool, bool]],
