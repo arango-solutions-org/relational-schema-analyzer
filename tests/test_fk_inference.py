@@ -496,6 +496,65 @@ class TestPascalCaseColumns:
         assert (c.foreign_table, c.method, c.confidence) == ("customers", "name_suffix", pytest.approx(0.85))
 
 
+def _text_keyed(name: str, key: str) -> Table:
+    return _tbl(name, [(key, "text", False, True)], pk=[key])
+
+
+def _with_text_column(name: str, column: str) -> Table:
+    return _tbl(name, [_INT_PK, (column, "text", False, False)], pk=["id"])
+
+
+class TestKeyNameCaseForms:
+    """Matching a column to another table's key by name ignores camelCase (#93).
+
+    `ProductSku` was compared as `productsku` with `product_sku`, so a PascalCase column
+    and a snake_case key (or the reverse) never matched. arango-schema-analyzer, which
+    strips separators before comparing, matched both.
+    """
+
+    @pytest.mark.parametrize(
+        "key, column",
+        [
+            ("product_sku", "ProductSku"),
+            ("ProductSku", "product_sku"),
+            ("customer_code", "customerCode"),
+        ],
+    )
+    def test_a_key_matches_across_case_styles(self, key, column):
+        s = _schema(_text_keyed("products", key), _with_text_column("order_items", column))
+        (c,) = infer_foreign_keys(s)
+        assert (c.foreign_table, c.foreign_columns[0], c.method) == ("products", key, "pk_name_match")
+
+    @pytest.mark.parametrize(
+        "key, column",
+        [("product_sku", "product_sku"), ("ProductSku", "ProductSku"), ("ProductSku", "productsku")],
+    )
+    def test_matches_that_already_worked_are_unchanged(self, key, column):
+        s = _schema(_text_keyed("products", key), _with_text_column("order_items", column))
+        (c,) = infer_foreign_keys(s)
+        assert (c.foreign_table, c.method, c.confidence) == ("products", "pk_name_match", pytest.approx(0.65))
+
+    def test_one_key_never_takes_two_of_the_columns_slots(self):
+        # `ProductSku` finds `products.ProductSku` by both lookups and `skus.product_sku`
+        # by the snake_case one only. Without the de-duplication, the repeat would take
+        # the second slot and push `skus` out.
+        s = _schema(
+            _text_keyed("products", "ProductSku"),
+            _text_keyed("skus", "product_sku"),
+            _with_text_column("order_items", "ProductSku"),
+        )
+        out = infer_foreign_keys(s, options=InferenceOptions(max_candidates_per_column=2))
+        assert {c.foreign_table for c in out} == {"products", "skus"}
+
+    def test_the_copy_rule_applies_to_the_combined_matches(self):
+        s = _schema(
+            _text_keyed("old_rental", "RentalCode"),
+            _text_keyed("new_rental", "RentalCode"),
+            _with_text_column("old_payment", "rental_code"),
+        )
+        assert {c.foreign_table for c in infer_foreign_keys(s)} == {"old_rental"}
+
+
 def _film_actor(name: str) -> Table:
     """A junction table with a composite primary key, Pagila's `film_actor` shape."""
     return _tbl(
