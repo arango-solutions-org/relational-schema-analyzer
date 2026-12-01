@@ -471,6 +471,22 @@ class TestPascalCaseColumns:
         out = infer_foreign_keys(s, options=InferenceOptions(max_candidates_per_column=2))
         assert {c.foreign_table for c in out} == {"CustomerAccount", "customeraccount"}
 
+    def test_a_pascal_case_column_matches_a_named_key(self):
+        # The `{prefix}_{key}` pattern now applies too: `StatusCode` reads as
+        # `status_code` and finds `status.code`, as `status_code` does (PR #92 review).
+        # Columns that only look like it (`OrderDate`, `CreatedBy`, `IsActive`) need a
+        # table and key of those names, so they still find nothing here.
+        s = _schema(
+            _tbl("status", [("code", "text", False, True)], pk=["code"]),
+            _tbl(
+                "orders",
+                [_INT_PK, ("StatusCode", "text", False, False), ("OrderDate", "date", True, False),
+                 ("CreatedBy", "text", True, False), ("IsActive", "boolean", True, False)],
+                pk=["id"],
+            ),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {("orders", "StatusCode", "status", "code")}
+
     def test_a_snake_case_column_is_matched_exactly_as_before(self):
         s = _schema(
             _tbl("customers", [_INT_PK], pk=["id"]),
