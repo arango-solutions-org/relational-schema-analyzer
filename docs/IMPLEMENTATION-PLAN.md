@@ -809,6 +809,22 @@ projection — the whole core (Phases 0–5) landed together in the first releas
     and Turtle and R2RML are byte-identical. arango-schema-analyzer has the same fix
     (its PR #79). Open PR #49 (OWL import) needs one test updated when it rebases.
 
+- **v0.16.1** — **keys behind a table-name prefix, copies kept apart, and SQLite rows
+  readable.** A patch release: every change adds a finding or fixes one, and nothing a
+  caller already relied on changes shape.
+  - *Prefixed targets* (#79, PR #82). `fact_sales.customer_id` now finds `dim_customer`
+    and `old_rooms.hotel_id` finds `old_hotels`, from a fixed list of prefixes, with a 0.1
+    confidence penalty so an exact name wins a tie. Corpus recall with prefixed tables:
+    0 of 63 to 57 of 63; the unprefixed corpus does not move. Brought forward from 0.17.0.
+  - *Copies kept apart* (#81, PR #84). The multi-column and key-name passes no longer link
+    a table to its twin in another copy: on a two-copy Pagila, wrong links drop from 144 to
+    8, with correct links and every single-copy score unchanged.
+  - *SQLite can be bulk-read* (PR #86). `SqliteConnector.open_session()` returns a
+    read-only session holding one snapshot (`count_rows`, `stream_rows`,
+    `dump_table_to_csv`). Callers that sample rows through a session, such as AOE's
+    grounded naming, got nothing from SQLite before (arango-ontoextract#68).
+  Verified: pytest 1485 passed, 70 skipped; ruff clean; mypy clean.
+
 - **v0.16.0** — **no connection error can print a credential.** A minor version because
   connection error messages change shape: they now name the driver's error type.
   - *Credentials masked everywhere* (#57, PR #78). Only Snowflake used to mask. The other
@@ -869,7 +885,7 @@ Planned next:
      accept one only when the name says so, never on value overlap alone.
   2. [#79](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/79) —
      **merged in [#82](https://github.com/arango-solutions-org/relational-schema-analyzer/pull/82),
-     for 0.17.0.** Targets whose table name has
+     released in 0.16.1.** Targets whose table name has
      a prefix (`dim_customer`, `OLD_HOTELS`). On the corpus with prefixed tables and `id`
      keys it takes recall from 0 of 63 to 57 of 63; the unprefixed corpus does not move.
      Ported to arango-schema-analyzer in
@@ -877,7 +893,8 @@ Planned next:
      which also reads camelCase prefixes (`dimCustomer`); RSA's
      [#83](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/83) can adopt that rule.
      - [#81](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/81) —
-       **in review as [#84](https://github.com/arango-solutions-org/relational-schema-analyzer/pull/84).**
+       **merged in [#84](https://github.com/arango-solutions-org/relational-schema-analyzer/pull/84),
+       released in 0.16.1.**
        Found by measuring #79: the multi-column and key-name passes linked a table to its
        twin in another copy. On a two-copy Pagila, wrong links drop from 144 to 8; correct
        links and every single-copy score are unchanged. The arango-schema-analyzer port is
