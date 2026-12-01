@@ -379,6 +379,74 @@ class TestCopyTwins:
         s = _schema(_film_actor("raw_film_actor"), _film_actor("stg_film_actor"))
         assert not any(c.method == "composite" for c in infer_foreign_keys(s))
 
+    # A migration mapping table names the other copy on purpose (PR #84 review). Refusing
+    # every cross-copy link dropped these, which main finds.
+
+    def test_a_column_naming_the_other_copys_table_keeps_its_link(self):
+        s = _schema(
+            _keyed("old_hotels", "id"),
+            _keyed("new_hotels", "id"),
+            _tbl(
+                "new_hotel_xref",
+                [_INT_PK, ("old_hotel_id", "integer", False, False), ("new_hotel_id", "integer", False, False)],
+                pk=["id"],
+            ),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {
+            ("new_hotel_xref", "old_hotel_id", "old_hotels", "id"),
+            ("new_hotel_xref", "new_hotel_id", "new_hotels", "id"),
+        }
+
+    def test_a_key_only_the_other_copy_has_keeps_its_link(self):
+        s = _schema(
+            _keyed("old_hotels", "old_hotel_code"),
+            _keyed("new_hotels", "new_hotel_code"),
+            _tbl(
+                "new_hotel_xref",
+                [_INT_PK, ("old_hotel_code", "integer", False, False), ("new_hotel_code", "integer", False, False)],
+                pk=["id"],
+            ),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {
+            ("new_hotel_xref", "old_hotel_code", "old_hotels", "old_hotel_code"),
+            ("new_hotel_xref", "new_hotel_code", "new_hotels", "new_hotel_code"),
+        }
+
+    def test_a_composite_reference_within_one_copy_is_kept(self):
+        # The `new_` copy holds the same key, but `old_rental → old_inventory` stays in its
+        # own copy: nothing is crossed.
+        pair = [("film_id", "integer", False, True), ("store_id", "integer", False, True)]
+        rental_cols = [_INT_PK] + [(n, t, nul, False) for n, t, nul, _ in pair]
+        s = _schema(
+            _tbl("old_inventory", pair, pk=["film_id", "store_id"]),
+            _tbl("new_inventory", pair, pk=["film_id", "store_id"]),
+            _tbl("old_rental", rental_cols, pk=["id"]),
+        )
+        composite = {(c.table, c.foreign_table) for c in infer_foreign_keys(s) if c.method == "composite"}
+        assert ("old_rental", "old_inventory") in composite
+        assert ("old_rental", "new_inventory") not in composite
+
+    def test_a_composite_key_only_the_other_copy_has_keeps_its_link(self):
+        # `old_booking`'s key is not one the `new_` copy holds, so this is a reference.
+        pair = [("hotel_ref", "integer", False, True), ("room_ref", "integer", False, True)]
+        s = _schema(
+            _tbl("old_booking", pair, pk=["hotel_ref", "room_ref"]),
+            _tbl("new_booking_map", [_INT_PK] + [(n, t, nul, False) for n, t, nul, _ in pair], pk=["id"]),
+        )
+        assert any(
+            c.method == "composite" and c.table == "new_booking_map" and c.foreign_table == "old_booking"
+            for c in infer_foreign_keys(s)
+        )
+
+
+def test_every_table_name_prefix_is_either_a_copy_or_a_role():
+    # A prefix added later must be classified on purpose: counting it as a copy removes
+    # suggestions, so it must not happen by default (PR #84 review).
+    from relational_schema_analyzer import fk_inference as fk
+
+    assert fk._COPY_PREFIXES | fk._ROLE_PREFIXES == fk._TABLE_NAME_PREFIXES
+    assert not fk._COPY_PREFIXES & fk._ROLE_PREFIXES
+
 
 def _keyed_tbl(
     name: str,
