@@ -356,6 +356,65 @@ class TestPrefixedTableNames:
         assert _pairs(infer_foreign_keys(s)) == {("oldPayment", "rental_id", "oldRental", "rental_id")}
 
 
+class TestPascalCaseExactNames:
+    """A multi-word PascalCase table matches a snake_case column by exact name (#88).
+
+    `customer_account` used to be compared only with `customeraccount`, so SQL Server,
+    MySQL and quoted Snowflake tables such as `CustomerAccount` were never found.
+    """
+
+    @pytest.mark.parametrize(
+        "table, column",
+        [
+            ("CustomerAccount", "customer_account_id"),
+            ("OrderLine", "order_line_id"),
+            ("customerAccount", "customer_account_id"),
+            ("OrderLines", "order_line_id"),  # plural, as for snake_case names
+        ],
+    )
+    def test_a_multi_word_pascal_case_table_is_found(self, table, column):
+        s = _schema(
+            _tbl(table, [_INT_PK], pk=["id"]),
+            _tbl("Orders", [_INT_PK, (column, "integer", False, False)], pk=["id"]),
+        )
+        out = infer_foreign_keys(s)
+        assert _pairs(out) == {("Orders", column, table, "id")}
+        assert "prefix" not in out[0].evidence[0]  # an exact match: no penalty
+
+    @pytest.mark.parametrize("table", ["customers", "CUSTOMERS", "Customers"])
+    def test_names_without_a_case_boundary_match_as_before(self, table):
+        s = _schema(
+            _tbl(table, [_INT_PK], pk=["id"]),
+            _tbl("orders", [_INT_PK, ("customer_id", "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {("orders", "customer_id", table, "id")}
+
+    def test_a_pascal_case_column_still_matches_through_the_lower_cased_name(self):
+        # `CustomerAccountID` is lower-cased before it is split, so it needs the table's
+        # `customeraccount` form; the snake_case form alone would lose this match.
+        s = _schema(
+            _tbl("CustomerAccount", [_INT_PK], pk=["id"]),
+            _tbl("Orders", [_INT_PK, ("CustomerAccountID", "integer", False, False)], pk=["id"]),
+        )
+        assert ("Orders", "CustomerAccountID", "CustomerAccount", "id") in _pairs(infer_foreign_keys(s))
+
+    def test_the_exact_pascal_case_table_outranks_a_prefixed_one(self):
+        # The one answer #88 changes: before, `dim_customer_account` was the only match.
+        s = _schema(
+            _tbl("CustomerAccount", [_INT_PK], pk=["id"]),
+            _tbl("dim_customer_account", [_INT_PK], pk=["id"]),
+            _tbl("Orders", [_INT_PK, ("customer_account_id", "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {("Orders", "customer_account_id", "CustomerAccount", "id")}
+
+    def test_an_acronym_stays_one_word(self):
+        # `SKUItem` has no lower-case letter before `I`, so it reads as `skuitem`, not
+        # `sku_item`. The same known limit as #83's prefixes.
+        from relational_schema_analyzer.fk_inference import _exact_name_forms
+
+        assert _exact_name_forms("SKUItem") == frozenset({"skuitem"})
+
+
 def _film_actor(name: str) -> Table:
     """A junction table with a composite primary key, Pagila's `film_actor` shape."""
     return _tbl(
