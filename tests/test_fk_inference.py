@@ -265,6 +265,20 @@ class TestPrefixedTableNames:
             ("bookings", "hotel_id", "new_hotels", "id"),
         }
 
+    def test_a_fact_table_means_the_dimension_not_the_staging_copy(self):
+        # dbt's default layout: staging and mart models in one schema. A staging model
+        # still refers within its own layer.
+        s = _schema(
+            _tbl("dim_customer", [_INT_PK], pk=["id"]),
+            _tbl("stg_customer", [_INT_PK], pk=["id"]),
+            _tbl("fact_sales", [_INT_PK, ("customer_id", "integer", False, False)], pk=["id"]),
+            _tbl("stg_orders", [_INT_PK, ("customer_id", "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {
+            ("fact_sales", "customer_id", "dim_customer", "id"),
+            ("stg_orders", "customer_id", "stg_customer", "id"),
+        }
+
     def test_a_copy_without_its_own_twin_uses_the_one_there_is(self):
         # old_rooms has no old_hotels, so new_hotels is the only hotels table.
         s = _schema(

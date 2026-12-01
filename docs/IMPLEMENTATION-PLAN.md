@@ -868,7 +868,8 @@ Planned next:
      **open.** Self-references (`reports_to`, `parent_id`). Their safeguard is on the issue:
      accept one only when the name says so, never on value overlap alone.
   2. [#79](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/79) —
-     **in progress** (branch `feat/fk-prefixed-table-names`). Targets whose table name has
+     **in review as [#82](https://github.com/arango-solutions-org/relational-schema-analyzer/pull/82).**
+     Targets whose table name has
      a prefix (`dim_customer`, `OLD_HOTELS`). On the corpus with prefixed tables and `id`
      keys it takes recall from 0 of 63 to 57 of 63; the unprefixed corpus does not move.
      Measuring it found [#81](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/81):

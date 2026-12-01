@@ -640,6 +640,11 @@ _TABLE_NAME_PREFIXES = frozenset(
 )
 #: Numbered copies — ``v1_``, ``v2_`` — are the same kind of prefix as ``old_``/``new_``.
 _VERSION_PREFIX = re.compile(r"v\d+")
+#: Prefixes of tables that exist to be referenced. When ``dim_customer`` and
+#: ``stg_customer`` both match, a fact table means the dimension: dbt puts staging and
+#: mart models in one schema by default, and without this every fact-table key gets a
+#: second, wrong proposal into the staging copy (PR #82 review).
+_REFERENCE_TABLE_PREFIXES = frozenset({"dim", "ref", "lkp"})
 
 #: Confidence deducted when the target was found only after removing a table-name
 #: prefix. The same size as the nullable-key adjustment: enough that an exact name
@@ -674,8 +679,10 @@ def _candidate_tables_for_prefix(
        schema that already got an answer gets a different one.
     2. **With the source table's own prefix** — ``old_rooms.hotel_id`` →
        ``old_hotels``, never ``new_hotels``. A copy of a schema refers within itself.
-    3. **With any known prefix** — ``fact_sales.customer_id`` → ``dim_customer``. If
-       several copies match (``old_hotels`` and ``new_hotels`` from an unprefixed
+    3. **With any known prefix** — ``fact_sales.customer_id`` → ``dim_customer``. A
+       reference-table prefix (``dim_``, ``ref_``, ``lkp_``) wins over the rest, so
+       ``stg_customer`` beside ``dim_customer`` is not proposed. Otherwise, if several
+       copies match (``old_hotels`` and ``new_hotels`` from an unprefixed
        ``bookings``), all are returned: nothing in the names says which is meant.
 
     ``table_name_prefix`` is ``None`` for an exact match and the removed prefix
@@ -703,7 +710,8 @@ def _candidate_tables_for_prefix(
         same_copy = [
             (t, p) for t, p in prefixed if source_split is not None and p == source_split[0]
         ]
-        chosen = list(same_copy or prefixed)
+        reference = [(t, p) for t, p in prefixed if p in _REFERENCE_TABLE_PREFIXES]
+        chosen = list(same_copy or reference or prefixed)
 
     return [
         (table_name, col_name, is_pk, table_prefix)
