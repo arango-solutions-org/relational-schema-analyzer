@@ -99,6 +99,7 @@ way are recorded in ``docs/DESIGN-ADDENDUM-denormalization.md``.
 
 from __future__ import annotations
 
+import functools
 import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal, Optional, Sequence, TypeVar, cast
@@ -655,10 +656,16 @@ _REFERENCE_TABLE_PREFIXES = frozenset({"dim", "ref", "lkp"})
 _PREFIXED_TABLE_PENALTY = 0.1
 
 
+@functools.lru_cache(maxsize=65536)
 def _table_name_prefix(table_name: str) -> Optional[tuple[str, str]]:
     """Split ``dim_customer`` or ``tblCustomer`` into ``(prefix, rest)``, both lower-cased.
 
     ``None`` without a known prefix.
+
+    Cached: the target lookup asks this for every table on every column's name pattern,
+    so on 600 tables × 20 columns the uncached camelCase fallback made inference 5–7×
+    slower than before it (PR #89 review). The answer depends on the name alone, and
+    the bound keeps a long-running process (the MCP server) from growing it forever.
     """
     head, sep, rest = table_name.lower().partition("_")
     if sep and rest and (head in _TABLE_NAME_PREFIXES or _VERSION_PREFIX.fullmatch(head)):
