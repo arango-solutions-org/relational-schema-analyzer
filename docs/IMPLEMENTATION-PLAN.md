@@ -809,6 +809,27 @@ projection — the whole core (Phases 0–5) landed together in the first releas
     and Turtle and R2RML are byte-identical. arango-schema-analyzer has the same fix
     (its PR #79). Open PR #49 (OWL import) needs one test updated when it rebases.
 
+- **v0.16.2** — **Ossie files read as current tools write them, and camelCase names
+  matched.** A patch release: every change adds a finding or fixes one, and no output
+  changes shape. Some scores change (below).
+  - *Ossie reader* (#96, PR #97). Reads the current layout (one model at the top level)
+    as well as the older `semantic_model:` list; a file with no datasets is an error, not
+    an empty schema. Tables take their physical name from `source` and columns from their
+    field's expression, keeping the model's business names in `extra['osiName']`; keys and
+    relationships are translated; `datatype` maps to a type. On NVIDIA Auto Ontology's
+    Ossie exports of the 11 BIRD databases: 0 of 11 files imported before; now all 11,
+    with 72 of 72 tables and 754 of 792 columns under their physical names. The other 38
+    columns have names that need quoting and NVIDIA writes them unquoted; they are kept
+    and marked `extra['osiComputed']`, not guessed.
+  - *camelCase table prefixes* (#83, PR #89): `tblOrders.customer_id` finds `tblCustomer`,
+    and `oldRental`/`newRental` copies are kept apart.
+  - *PascalCase names* (#88, PR #90; #91, PR #92): exact-name matching finds
+    `CustomerAccount`, and `CustomerAccountID` finds `customer_account`. Existing
+    PascalCase-ID suggestions score higher.
+  - *camelCase key names* (#93, PR #94): `ProductSku` matches a `product_sku` key.
+  - Tests pin the copy rule's shared-table and role-prefix conditions (#85, PR #87).
+  Verified: pytest 1538 passed, 70 skipped; ruff clean; mypy clean.
+
 - **v0.16.1** — **keys behind a table-name prefix, copies kept apart, and SQLite rows
   readable.** A patch release: every change adds a finding or fixes one, and nothing a
   caller already relied on changes shape.
@@ -891,7 +912,8 @@ Planned next:
      Ported to arango-schema-analyzer in
      [arango-schema-analyzer#83](https://github.com/arango-solutions-org/arango-schema-analyzer/pull/83),
      which also reads camelCase prefixes (`dimCustomer`); RSA's
-     [#83](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/83) can adopt that rule.
+     [#83](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/83) adopted that rule,
+     released in 0.16.2.
      - [#81](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/81) —
        **merged in [#84](https://github.com/arango-solutions-org/relational-schema-analyzer/pull/84),
        released in 0.16.1.**
