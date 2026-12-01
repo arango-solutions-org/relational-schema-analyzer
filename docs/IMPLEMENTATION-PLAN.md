@@ -860,3 +860,28 @@ Planned next:
     In RSA it should be **reported with its agreement ratio, not deleted**: describing the
     schema is the job, and dropping an edge is a consumer's decision. Belongs with the
     denormalization work, not before it.
+- **Deferred findings from NVIDIA Auto Ontology 1.3.0** (December 2026). Its FK inference
+  starts from meaning (vector search plus an LLM pick) and then checks the pick against the
+  data; ours starts from names and checks with value overlap. In priority order, the foreign
+  keys it finds and we miss:
+  1. [#46](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/46) —
+     **open.** Self-references (`reports_to`, `parent_id`). Their safeguard is on the issue:
+     accept one only when the name says so, never on value overlap alone.
+  2. [#79](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/79) —
+     **in review as [#82](https://github.com/arango-solutions-org/relational-schema-analyzer/pull/82).**
+     Targets whose table name has
+     a prefix (`dim_customer`, `OLD_HOTELS`). On the corpus with prefixed tables and `id`
+     keys it takes recall from 0 of 63 to 57 of 63; the unprefixed corpus does not move.
+     Measuring it found [#81](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/81):
+     the multi-column and key-name passes link a table to its twin in another copy.
+     The arango-schema-analyzer port is
+     [arango-schema-analyzer#82](https://github.com/arango-solutions-org/arango-schema-analyzer/issues/82),
+     to start once this merges.
+  3. [#80](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/80) —
+     **open.** Keys named for their role (`created_by`, `owner`). Needs a search that starts
+     from values. The largest of the three and the one most likely to match by coincidence,
+     so it needs a corpus measurement before it ships.
+
+  Not adopted: their 95%-distinct-in-1,000-rows test for "unique" (ours confirms exactly),
+  their check of only the lowest 20 values on each side (ours checks up to 10,000 child values
+  against the whole parent), and an LLM choice (it would make the output vary between runs).

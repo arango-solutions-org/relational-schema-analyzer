@@ -47,6 +47,10 @@ patterns:
    (``sku`` in one table and ``sku`` as PK of another; we never match
    bare ``id``).
 
+Patterns 1–3 look for the target table by exact name first. Only when none exists
+do they accept one behind a known table-name prefix (``dim_customer``,
+``old_hotels``), preferring the source table's own prefix, at ``-0.1`` (#79).
+
 Each match is filtered by JSON-level type compatibility
 (``pg_type_to_json_type`` shared between PG and Snowflake). Confidence
 starts at a pattern-specific base and is modulated by:
@@ -94,6 +98,7 @@ way are recorded in ``docs/DESIGN-ADDENDUM-denormalization.md``.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal, Optional, Sequence, TypeVar, cast
 
@@ -535,12 +540,17 @@ def _candidates_for_column(
     # Pattern 1 / 2: {prefix}_id, {prefix}id, {prefix}_{keycol}
     prefix_matches = _split_prefix(local_lower)
     for prefix, suffix, method, base_conf in prefix_matches:
-        for foreign_table, foreign_col, is_pk in _candidate_tables_for_prefix(schema, prefix):
+        for foreign_table, foreign_col, is_pk, table_prefix in _candidate_tables_for_prefix(
+            schema, prefix, table_name
+        ):
             if foreign_table == table_name:
                 continue
             if suffix and suffix != foreign_col.lower():
                 # e.g. pattern `{prefix}_{keycol}` wants suffix == the key's name.
                 continue
+            penalty = (0.0 if is_pk else _UNIQUE_TARGET_PENALTY) + (
+                0.0 if table_prefix is None else _PREFIXED_TABLE_PENALTY
+            )
             cand = _make_candidate(
                 schema,
                 table_name,
@@ -548,10 +558,15 @@ def _candidates_for_column(
                 foreign_table,
                 [foreign_col],
                 method=method,
-                base_confidence=base_conf - (0.0 if is_pk else _UNIQUE_TARGET_PENALTY),
+                base_confidence=base_conf - penalty,
                 evidence=[
                     f"name pattern '{col.name}' → {foreign_table}.{foreign_col}"
                     + ("" if is_pk else " (UNIQUE column, not the primary key)")
+                    + (
+                        ""
+                        if table_prefix is None
+                        else f" (matched after removing table-name prefix '{table_prefix}_')"
+                    )
                 ],
             )
             if cand is not None:
@@ -612,26 +627,97 @@ def _split_prefix(col_lower: str) -> list[tuple[str, str, InferenceMethod, float
     return out
 
 
+#: Table-name prefixes that mark a table's role or copy rather than what it holds
+#: (#79). Warehouses name the customer table ``dim_customer``, staging layers
+#: ``stg_customer``, and a migration often keeps ``old_hotels`` beside ``new_hotels``.
+#: Matched as the whole first ``_``-separated word, case-insensitively.
+#:
+#: A fixed list on purpose. Treating *any* first word as a prefix would read
+#: ``order_items`` as an ``order_`` copy of ``items``, and ``order_items.product_id``
+#: would then go looking for an ``order_products`` table.
+_TABLE_NAME_PREFIXES = frozenset(
+    {"dim", "fact", "fct", "stg", "tbl", "raw", "src", "ref", "lkp", "old", "new", "legacy"}
+)
+#: Numbered copies — ``v1_``, ``v2_`` — are the same kind of prefix as ``old_``/``new_``.
+_VERSION_PREFIX = re.compile(r"v\d+")
+#: Prefixes of tables that exist to be referenced. When ``dim_customer`` and
+#: ``stg_customer`` both match, a fact table means the dimension: dbt puts staging and
+#: mart models in one schema by default, and without this every fact-table key gets a
+#: second, wrong proposal into the staging copy (PR #82 review).
+_REFERENCE_TABLE_PREFIXES = frozenset({"dim", "ref", "lkp"})
+
+#: Confidence deducted when the target was found only after removing a table-name
+#: prefix. The same size as the nullable-key adjustment: enough that an exact name
+#: wins any tie, not enough to push a candidate under ``min_confidence`` by itself.
+_PREFIXED_TABLE_PENALTY = 0.1
+
+
+def _table_name_prefix(table_name: str) -> Optional[tuple[str, str]]:
+    """Split ``dim_customer`` into ``("dim", "customer")``; ``None`` without a known prefix."""
+    head, sep, rest = table_name.lower().partition("_")
+    if not sep or not rest:
+        return None
+    if head in _TABLE_NAME_PREFIXES or _VERSION_PREFIX.fullmatch(head):
+        return head, rest
+    return None
+
+
 def _candidate_tables_for_prefix(
-    schema: Schema, prefix: str
-) -> list[tuple[str, str, bool]]:
-    """Return ``(table_name, key_column, is_primary_key)`` for every single-column
-    candidate key of the tables whose name matches ``prefix`` in singular/plural form.
+    schema: Schema, prefix: str, source_table: str
+) -> list[tuple[str, str, bool, Optional[str]]]:
+    """Return ``(table_name, key_column, is_primary_key, table_name_prefix)`` for every
+    single-column candidate key of the tables whose name matches ``prefix`` in
+    singular/plural form.
 
     One table can contribute several entries — a surrogate PK *and* a natural unique
     key are both legitimate referents, and which one a given child column actually
     points at is decided downstream by the type check and the confidence ranking.
+
+    The name is tried in three steps, and the first that finds a table wins (#79):
+
+    1. **Exactly** — ``customer_id`` → ``customer`` / ``customers``. Unchanged, so no
+       schema that already got an answer gets a different one.
+    2. **With the source table's own prefix** — ``old_rooms.hotel_id`` →
+       ``old_hotels``, never ``new_hotels``. A copy of a schema refers within itself.
+    3. **With any known prefix** — ``fact_sales.customer_id`` → ``dim_customer``. A
+       reference-table prefix (``dim_``, ``ref_``, ``lkp_``) wins over the rest, so
+       ``stg_customer`` beside ``dim_customer`` is not proposed. Otherwise, if several
+       copies match (``old_hotels`` and ``new_hotels`` from an unprefixed
+       ``bookings``), all are returned: nothing in the names says which is meant.
+
+    ``table_name_prefix`` is ``None`` for an exact match and the removed prefix
+    otherwise, so the caller can lower the score and say why.
     """
     if not prefix:
         return []
-    candidates: list[tuple[str, str, bool]] = []
     target_names = {prefix, _pluralize(prefix), _singularize(prefix)}
-    for table_name, table in schema.tables.items():
-        if table_name.lower() not in target_names:
+
+    exact: list[str] = []
+    prefixed: list[tuple[str, str]] = []  # (table_name, its prefix)
+    for table_name in schema.tables:
+        if table_name.lower() in target_names:
+            exact.append(table_name)
             continue
-        for col_name, is_pk in _single_column_candidate_keys(table):
-            candidates.append((table_name, col_name, is_pk))
-    return candidates
+        split = _table_name_prefix(table_name)
+        if split is not None and split[1] in target_names:
+            prefixed.append((table_name, split[0]))
+
+    chosen: list[tuple[str, Optional[str]]]
+    if exact:
+        chosen = [(t, None) for t in exact]
+    else:
+        source_split = _table_name_prefix(source_table)
+        same_copy = [
+            (t, p) for t, p in prefixed if source_split is not None and p == source_split[0]
+        ]
+        reference = [(t, p) for t, p in prefixed if p in _REFERENCE_TABLE_PREFIXES]
+        chosen = list(same_copy or reference or prefixed)
+
+    return [
+        (table_name, col_name, is_pk, table_prefix)
+        for table_name, table_prefix in chosen
+        for col_name, is_pk in _single_column_candidate_keys(schema.tables[table_name])
+    ]
 
 
 from .naming import pluralize as _pluralize  # noqa: E402
