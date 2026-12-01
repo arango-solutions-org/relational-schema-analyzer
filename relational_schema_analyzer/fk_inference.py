@@ -606,6 +606,13 @@ def _candidates_for_column(
         for foreign_table, foreign_col, is_pk in _within_own_copy(table_name, key_matches):
             if foreign_table == table_name:
                 continue
+            if foreign_col.lower() != local_lower and (foreign_table, foreign_col) in found:
+                # Found only through a #93 snake_case form, and the name patterns
+                # already proposed it: a repeat here would take one of the column's
+                # slots and could push out a different suggestion (PR #94 review:
+                # `user_id` lost `user_profile.user_id` to a second `Users.UserId`).
+                # Matches on the same lower-cased name are left exactly as before.
+                continue
             cand = _make_candidate(
                 schema,
                 table_name,

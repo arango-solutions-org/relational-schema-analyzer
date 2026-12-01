@@ -546,6 +546,32 @@ class TestKeyNameCaseForms:
         out = infer_foreign_keys(s, options=InferenceOptions(max_candidates_per_column=2))
         assert {c.foreign_table for c in out} == {"products", "skus"}
 
+    def test_a_new_form_never_repeats_a_name_match_and_pushes_out_another(self):
+        # `user_id` finds `Users.UserId` by name; through the new `user_id` form it
+        # would find it again by key name, tie `user_profile.user_id` at 0.65 and take
+        # the column's third slot (PR #94 review). Main showed all three.
+        s = _schema(
+            _tbl("Users", [("UserId", "integer", False, True)], pk=["UserId"]),
+            _tbl("user", [_INT_PK], pk=["id"]),
+            _tbl("user_profile", [("user_id", "integer", False, True)], pk=["user_id"]),
+            _tbl("orders", [_INT_PK, ("user_id", "integer", False, False)], pk=["id"]),
+        )
+        found = {(c.foreign_table, c.foreign_columns[0]) for c in infer_foreign_keys(s) if c.table == "orders"}
+        assert found == {("Users", "UserId"), ("user", "id"), ("user_profile", "user_id")}
+
+    def test_key_name_repeats_from_main_are_left_as_they_are(self):
+        # Records main's behaviour, deliberately unchanged by #93: an exact-name repeat
+        # (`customers.customer_id` by name and by key name) still takes a slot, so
+        # `customer_stats` is lost. #95 is the fix; update this test there.
+        s = _schema(
+            _tbl("customers", [("customer_id", "integer", False, True)], pk=["customer_id"]),
+            _tbl("customer_profile", [("customer_id", "integer", False, True)], pk=["customer_id"]),
+            _tbl("customer_stats", [("customer_id", "integer", False, True)], pk=["customer_id"]),
+            _tbl("orders", [_INT_PK, ("customer_id", "integer", False, False)], pk=["id"]),
+        )
+        found = {c.foreign_table for c in infer_foreign_keys(s) if c.table == "orders"}
+        assert found == {"customers", "customer_profile"}
+
     def test_the_copy_rule_applies_to_the_combined_matches(self):
         s = _schema(
             _text_keyed("old_rental", "RentalCode"),
