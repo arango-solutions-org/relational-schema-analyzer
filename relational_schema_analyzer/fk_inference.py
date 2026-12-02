@@ -47,6 +47,11 @@ patterns:
    (``sku`` in one table and ``sku`` as PK of another; we never match
    bare ``id``).
 
+Patterns 1–3 look for the target table by exact name first. Only when none exists
+do they accept one behind a known table-name prefix (``dim_customer``,
+``old_hotels``, or camelCase ``tblCustomer`` per #83), preferring the source table's own
+prefix, at ``-0.1`` (#79).
+
 Each match is filtered by JSON-level type compatibility
 (``pg_type_to_json_type`` shared between PG and Snowflake). Confidence
 starts at a pattern-specific base and is modulated by:
@@ -82,7 +87,8 @@ these directly, which is why they are documented rather than made private.
 Two things a consumer should know. Each probe returns ``None`` for "could not
 evaluate" and never raises, so a failed measurement degrades to *unmeasured* rather
 than to a wrong number — treat ``None`` as absence of evidence, not evidence of
-absence. And the ``group_single_valued`` probe is the expensive one: it groups
+absence. A sample with no non-null value is "could not evaluate" too, on every engine,
+not a measured 0.0 (#62). And the ``group_single_valued`` probe is the expensive one: it groups
 rather than scanning, so bound it with the sampler's ``limit`` and, on a
 pay-per-byte engine, a cost ceiling.
 
@@ -93,12 +99,16 @@ way are recorded in ``docs/DESIGN-ADDENDUM-denormalization.md``.
 
 from __future__ import annotations
 
+import functools
+import re
 from dataclasses import dataclass, field
-from typing import Any, Callable, Literal, Optional, Sequence, cast
+from typing import Any, Callable, Literal, Optional, Sequence, TypeVar, cast
 
 from pydantic import BaseModel, Field
 
 from .log import get_logger
+from .quoting import quote_ansi, quote_backtick, quote_bracket
+from .redact import connection_error, redact, secrets_in
 from .typemap import pg_type_to_json_type
 from .types import Column, ForeignKey, Schema, Table
 
@@ -160,7 +170,11 @@ class InferenceOptions:
     )
     max_candidates_per_column: int = 3
     allow_composite: bool = True
-    sample_overlap: bool = False
+    #: ``None`` (the default) samples whenever a sampler is passed. It used to default to
+    #: ``False``, so a sampler passed on its own was silently ignored, and every caller had
+    #: to write ``sample_overlap=sampler is not None`` (#60). ``False`` still turns
+    #: sampling off with a sampler present; ``True`` changes nothing without one.
+    sample_overlap: Optional[bool] = None
     overlap_veto_on_zero: bool = True
 
 
@@ -214,22 +228,17 @@ def _conclusive(exact: Optional[float]) -> bool:
     return exact is not None and exact >= _STRICT_IS_CONCLUSIVE
 
 
-def _pair(row: Any) -> tuple[Optional[float], Optional[float]]:
-    """Read ``(exact, normalized)`` from a result row that may carry only one column.
+def _masked(sampler: Any, err: BaseException) -> str:
+    """``str(err)`` with the sampler's credentials masked, for a log line (#57).
 
-    Every engine's overlap query selects both, but a cursor is not obliged to hand
-    back two values — a stub, an older driver, or a dialect that folded the second
-    expression away would give one. Treating the missing column as "not measured"
-    degrades to the strict comparison instead of raising.
+    A driver's error can repeat the password or token it was given, and these warnings go
+    to whatever collects the logs. The secrets come from the sampler's own connection
+    string and parameters; a plain callable sampler has neither, so its text is unchanged.
     """
-    if not row:
-        return None, None
-    exact = row[0]
-    norm = row[1] if len(row) > 1 else None
-    return (
-        None if exact is None else float(exact),
-        None if norm is None else float(norm),
+    secrets = secrets_in(
+        getattr(sampler, "connection_string", None), getattr(sampler, "_connect_params", None)
     )
+    return redact(str(err), secrets)
 
 
 def _better(exact: Optional[float], norm: Optional[float]) -> Optional[Overlap]:
@@ -321,6 +330,9 @@ def infer_foreign_keys(
     (one entry per ``(table, tuple(columns), foreign_table)`` triple),
     sorted by confidence descending, and filtered by
     ``options.min_confidence``.
+
+    A ``sampler`` adjusts confidence by value overlap (and vetoes a zero overlap)
+    unless ``options.sample_overlap`` is ``False``.
     """
     opts = options or InferenceOptions()
 
@@ -351,11 +363,11 @@ def infer_foreign_keys(
     # Composite pass: group single-column candidates sharing (table, foreign_table)
     composite: list[InferredForeignKey] = []
     if opts.allow_composite:
-        composite = _find_composite_candidates(schema, single, declared_index)
+        composite = _find_composite_candidates(schema, declared_index)
 
     # Sampler pass: adjust confidence on every candidate we still have.
     all_candidates = single + composite
-    if sampler is not None and opts.sample_overlap:
+    if sampler is not None and opts.sample_overlap is not False:
         sampled = [_apply_sampler(c, sampler, opts) for c in all_candidates]
         all_candidates = [c for c in sampled if c is not None]
 
@@ -454,7 +466,10 @@ def _multi_column_candidate_keys(table: Table) -> list[tuple[list[str], bool]]:
 def _build_candidate_key_index(schema: Schema) -> dict[str, list[tuple[str, str, bool]]]:
     """Index tables by each single-column candidate key name.
 
-    Returns ``{key_col_name_lower: [(table_name, key_col_name, is_primary_key), ...]}``.
+    Returns ``{key_col_name_form: [(table_name, key_col_name, is_primary_key), ...]}``.
+    Each key is indexed under both of its ``_exact_name_forms``, lower-cased and
+    snake_case, so ``ProductSku`` is found as ``productsku`` and as ``product_sku``
+    (#93). A key with no case boundary has one form, indexed exactly as before.
     Generic names (``id``, ``uuid``, …) do enter the index; they are consulted only
     via the ``{prefix}_id`` patterns and never matched bare (see
     :func:`_candidates_for_column`).
@@ -462,7 +477,8 @@ def _build_candidate_key_index(schema: Schema) -> dict[str, list[tuple[str, str,
     idx: dict[str, list[tuple[str, str, bool]]] = {}
     for table_name, table in schema.tables.items():
         for col_name, is_pk in _single_column_candidate_keys(table):
-            idx.setdefault(col_name.lower(), []).append((table_name, col_name, is_pk))
+            for form in _exact_name_forms(col_name):
+                idx.setdefault(form, []).append((table_name, col_name, is_pk))
     return idx
 
 
@@ -528,34 +544,74 @@ def _candidates_for_column(
     local_lower = col.name.lower()
 
     # Pattern 1 / 2: {prefix}_id, {prefix}id, {prefix}_{keycol}
-    prefix_matches = _split_prefix(local_lower)
-    for prefix, suffix, method, base_conf in prefix_matches:
-        for foreign_table, foreign_col, is_pk in _candidate_tables_for_prefix(schema, prefix):
-            if foreign_table == table_name:
-                continue
-            if suffix and suffix != foreign_col.lower():
-                # e.g. pattern `{prefix}_{keycol}` wants suffix == the key's name.
-                continue
-            cand = _make_candidate(
-                schema,
-                table_name,
-                [col.name],
-                foreign_table,
-                [foreign_col],
-                method=method,
-                base_confidence=base_conf - (0.0 if is_pk else _UNIQUE_TARGET_PENALTY),
-                evidence=[
-                    f"name pattern '{col.name}' → {foreign_table}.{foreign_col}"
-                    + ("" if is_pk else " (UNIQUE column, not the primary key)")
-                ],
-            )
-            if cand is not None:
-                candidates.append(cand)
+    #
+    # #91: a camelCase or PascalCase column is read with its case boundaries as
+    # underscores first — `CustomerAccountID` as `customer_account_id` — and scores as
+    # that snake_case name would, as arango-schema-analyzer scores them. Lower-cased
+    # alone it is `customeraccountid`, whose prefix never equals `customer_account`. The
+    # lower-cased reading still runs after it, for tables named without separators
+    # (`customeraccount`), but only adds targets the snake_case reading did not find, so
+    # one target never takes two of the column's `max_candidates_per_column` slots. A
+    # column with no case boundary has one reading, and is matched exactly as before.
+    snake = _CAMEL_BOUNDARY.sub("_", col.name).lower()
+    readings = [_split_prefix(snake), _split_prefix(local_lower)] if snake != local_lower else [
+        _split_prefix(local_lower)
+    ]
+    found: set[tuple[str, str]] = set()
+    for prefix_matches in readings:
+        found_in_reading: set[tuple[str, str]] = set()
+        for prefix, suffix, method, base_conf in prefix_matches:
+            for foreign_table, foreign_col, is_pk, table_prefix in _candidate_tables_for_prefix(
+                schema, prefix, table_name
+            ):
+                if foreign_table == table_name or (foreign_table, foreign_col) in found:
+                    continue
+                if suffix and suffix != foreign_col.lower():
+                    # e.g. pattern `{prefix}_{keycol}` wants suffix == the key's name.
+                    continue
+                penalty = (0.0 if is_pk else _UNIQUE_TARGET_PENALTY) + (
+                    0.0 if table_prefix is None else _PREFIXED_TABLE_PENALTY
+                )
+                cand = _make_candidate(
+                    schema,
+                    table_name,
+                    [col.name],
+                    foreign_table,
+                    [foreign_col],
+                    method=method,
+                    base_confidence=base_conf - penalty,
+                    evidence=[
+                        f"name pattern '{col.name}' → {foreign_table}.{foreign_col}"
+                        + ("" if is_pk else " (UNIQUE column, not the primary key)")
+                        + (
+                            ""
+                            if table_prefix is None
+                            else f" (matched after removing table-name prefix '{table_prefix}_')"
+                        )
+                    ],
+                )
+                if cand is not None:
+                    candidates.append(cand)
+                    found_in_reading.add((foreign_table, foreign_col))
+        found |= found_in_reading
 
     # Pattern 4: the column name is itself a candidate key elsewhere (non-generic).
     if local_lower not in opts.generic_pk_names:
-        for foreign_table, foreign_col, is_pk in key_index.get(local_lower, []):
+        # #93: also by the column's snake_case form, so `ProductSku` finds a
+        # `product_sku` key. The lower-cased lookup comes first and is unchanged, so no
+        # existing match moves; the second only adds keys the first did not find.
+        key_matches = list(key_index.get(local_lower, []))
+        if snake != local_lower:
+            key_matches += [m for m in key_index.get(snake, []) if m not in key_matches]
+        for foreign_table, foreign_col, is_pk in _within_own_copy(table_name, key_matches):
             if foreign_table == table_name:
+                continue
+            if foreign_col.lower() != local_lower and (foreign_table, foreign_col) in found:
+                # Found only through a #93 snake_case form, and the name patterns
+                # already proposed it: a repeat here would take one of the column's
+                # slots and could push out a different suggestion (PR #94 review:
+                # `user_id` lost `user_profile.user_id` to a second `Users.UserId`).
+                # Matches on the same lower-cased name are left exactly as before.
                 continue
             cand = _make_candidate(
                 schema,
@@ -607,26 +663,204 @@ def _split_prefix(col_lower: str) -> list[tuple[str, str, InferenceMethod, float
     return out
 
 
-def _candidate_tables_for_prefix(
-    schema: Schema, prefix: str
+#: Table-name prefixes that mark a table's role or copy rather than what it holds
+#: (#79). Warehouses name the customer table ``dim_customer``, staging layers
+#: ``stg_customer``, and a migration often keeps ``old_hotels`` beside ``new_hotels``.
+#: Matched as the whole first ``_``-separated word, case-insensitively.
+#:
+#: A fixed list on purpose. Treating *any* first word as a prefix would read
+#: ``order_items`` as an ``order_`` copy of ``items``, and ``order_items.product_id``
+#: would then go looking for an ``order_products`` table.
+_TABLE_NAME_PREFIXES = frozenset(
+    {"dim", "fact", "fct", "stg", "tbl", "raw", "src", "ref", "lkp", "old", "new", "legacy"}
+)
+#: Numbered copies — ``v1_``, ``v2_`` — are the same kind of prefix as ``old_``/``new_``.
+_VERSION_PREFIX = re.compile(r"v\d+")
+#: Prefixes of tables that exist to be referenced. When ``dim_customer`` and
+#: ``stg_customer`` both match, a fact table means the dimension: dbt puts staging and
+#: mart models in one schema by default, and without this every fact-table key gets a
+#: second, wrong proposal into the staging copy (PR #82 review).
+_REFERENCE_TABLE_PREFIXES = frozenset({"dim", "ref", "lkp"})
+
+#: Confidence deducted when the target was found only after removing a table-name
+#: prefix. The same size as the nullable-key adjustment: enough that an exact name
+#: wins any tie, not enough to push a candidate under ``min_confidence`` by itself.
+_PREFIXED_TABLE_PENALTY = 0.1
+
+
+@functools.lru_cache(maxsize=65536)
+def _table_name_prefix(table_name: str) -> Optional[tuple[str, str]]:
+    """Split ``dim_customer`` or ``tblCustomer`` into ``(prefix, rest)``, both lower-cased.
+
+    ``None`` without a known prefix.
+
+    Cached: the target lookup asks this for every table on every column's name pattern,
+    so on 600 tables × 20 columns the uncached camelCase fallback made inference 5–7×
+    slower than before it (PR #89 review). The answer depends on the name alone, and
+    the bound keeps a long-running process (the MCP server) from growing it forever.
+    """
+    head, sep, rest = table_name.lower().partition("_")
+    if sep and rest and (head in _TABLE_NAME_PREFIXES or _VERSION_PREFIX.fullmatch(head)):
+        return head, rest
+    return _camel_case_prefix(table_name)
+
+
+#: A numbered copy's prefix at the start of a camelCase name: ``v2`` in ``v2Rooms``.
+_VERSION_HEAD = re.compile(r"[vV]\d+")
+
+
+def _camel_case_prefix(table_name: str) -> Optional[tuple[str, str]]:
+    """A known prefix run into a camelCase or PascalCase name (#83).
+
+    Legacy SQL Server and Access schemas write ``tblCustomer`` rather than
+    ``tbl_customer``; ``dimCustomer``, ``DimCustomer`` and ``V2Rooms`` split the same way.
+    The name must go on with a capital, so ``dimension``, ``newsItems`` and ``Newcomers``
+    stay whole. A word prefix must also hold a lower-case letter, because an all-capitals
+    name has no case boundary at all: ``NEWSLETTERS`` is not ``NEW`` + ``SLETTERS``, and
+    ``OLDHotels`` stays whole too. A version prefix needs no such letter, since its digit
+    already ends it. Candidates are tried longest first: no prefix in today's list starts
+    another, so at most one can match, but the order stays fixed (the list is a set) if
+    such a prefix is ever added.
+
+    The same rule as arango-schema-analyzer's ``_camel_prefix`` (its PRs #83 and #85),
+    so the two engines read these names the same way. One difference: the rest comes back
+    in snake_case (``CustomerAccount`` → ``customer_account``), because RSA compares it
+    with names derived from snake_case columns, underscores included; ASA strips
+    separators before comparing, so it never needed this.
+    """
+    lowered = table_name.lower()
+    heads = [p for p in _TABLE_NAME_PREFIXES if lowered.startswith(p)]
+    version = _VERSION_HEAD.match(table_name)
+    if version:
+        heads.append(version.group(0))
+    for head in sorted(heads, key=len, reverse=True):
+        n = len(head)
+        rest = table_name[n:]
+        is_version = _VERSION_HEAD.fullmatch(table_name[:n]) is not None
+        if rest[:1].isupper() and (is_version or any(ch.islower() for ch in table_name[:n])):
+            return table_name[:n].lower(), _CAMEL_BOUNDARY.sub("_", rest).lower()
+    return None
+
+
+#: A lower-case letter or digit followed by a capital: where camelCase would put ``_``.
+_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+
+
+@functools.lru_cache(maxsize=65536)
+def _exact_name_forms(table_name: str) -> frozenset[str]:
+    """The forms a table's whole name is matched in: lower-cased, and snake_case (#88).
+
+    ``CustomerAccount`` is compared as ``customeraccount`` and as ``customer_account``,
+    so ``customer_account_id`` finds it. Before #88 only the lower-cased form was tried,
+    and a multi-word PascalCase table never matched a snake_case column. A name with no
+    case boundary (``customers``, ``CUSTOMERS``) has one form, unchanged.
+
+    Cached for the same reason as ``_table_name_prefix``: it is asked for every table on
+    every column's name pattern.
+    """
+    return frozenset({table_name.lower(), _CAMEL_BOUNDARY.sub("_", table_name).lower()})
+
+
+# ── Copies of one schema (#81) ──────────────────────────────────────
+
+#: Prefixes that mark a *copy* of the same tables: a migration's ``old_``/``new_``,
+#: ``legacy_``, numbered ``v1_``/``v2_`` (see ``_VERSION_PREFIX``), and the pipeline layers
+#: ``stg_``/``raw_``/``src_``, each a copy of the data before it. Listed explicitly, so a
+#: prefix added to ``_TABLE_NAME_PREFIXES`` later is *not* a copy until someone says so:
+#: treating tables as copies removes suggestions, so the safe default is not to.
+_COPY_PREFIXES = frozenset({"old", "new", "legacy", "stg", "raw", "src"})
+#: Prefixes that mark a role, not a copy: a ``dim_`` and a ``fact_`` table are different
+#: tables by design, and ``tbl_`` marks nothing at all. Every prefix in
+#: ``_TABLE_NAME_PREFIXES`` is in exactly one of the two sets (a test checks it).
+_ROLE_PREFIXES = frozenset({"dim", "fact", "fct", "ref", "lkp", "tbl"})
+
+
+def _copy_of(table_name: str) -> Optional[str]:
+    """The copy ``table_name`` belongs to (``"old"`` for ``old_rental``), or ``None``."""
+    split = _table_name_prefix(table_name)
+    if split is None:
+        return None
+    prefix = split[0]
+    return prefix if prefix in _COPY_PREFIXES or _VERSION_PREFIX.fullmatch(prefix) else None
+
+
+def _within_own_copy(
+    source_table: str, matches: list[tuple[str, str, bool]]
 ) -> list[tuple[str, str, bool]]:
-    """Return ``(table_name, key_column, is_primary_key)`` for every single-column
-    candidate key of the tables whose name matches ``prefix`` in singular/plural form.
+    """Key-name matches, without other copies' tables when the source's copy has one (#81).
+
+    ``old_payment.rental_id`` matches the key of ``old_rental`` and of ``new_rental``
+    equally; the name gives no reason to cross into the other copy, so only ``old_rental``
+    stays. A match only another copy has is kept: ``new_hotel_xref.old_hotel_code``, a key
+    that only ``old_hotels`` holds, is a migration mapping saying which copy it means. A
+    table outside every copy is never dropped.
+    """
+    own = _copy_of(source_table)
+    if own is None or not any(_copy_of(t) == own for t, _, _ in matches):
+        return matches
+    return [m for m in matches if _copy_of(m[0]) in (own, None)]
+
+
+def _candidate_tables_for_prefix(
+    schema: Schema, prefix: str, source_table: str
+) -> list[tuple[str, str, bool, Optional[str]]]:
+    """Return ``(table_name, key_column, is_primary_key, table_name_prefix)`` for every
+    single-column candidate key of the tables whose name matches ``prefix`` in
+    singular/plural form.
 
     One table can contribute several entries — a surrogate PK *and* a natural unique
     key are both legitimate referents, and which one a given child column actually
     points at is decided downstream by the type check and the confidence ranking.
+
+    The name is tried in three steps, and the first that finds a table wins (#79):
+
+    1. **Exactly** — ``customer_id`` → ``customer`` / ``customers``, and
+       ``customer_account_id`` → ``CustomerAccount`` (#88, ``_exact_name_forms``). A
+       lower-case or all-capitals name matches as it always did. The one answer that can
+       change: a column that used to fall through to a prefixed table only because a
+       multi-word PascalCase table was invisible now finds that table, as an exact name
+       should.
+    2. **With the source table's own prefix** — ``old_rooms.hotel_id`` →
+       ``old_hotels``, never ``new_hotels``. A copy of a schema refers within itself.
+    3. **With any known prefix** — ``fact_sales.customer_id`` → ``dim_customer``. A
+       reference-table prefix (``dim_``, ``ref_``, ``lkp_``) wins over the rest, so
+       ``stg_customer`` beside ``dim_customer`` is not proposed. Otherwise, if several
+       copies match (``old_hotels`` and ``new_hotels`` from an unprefixed
+       ``bookings``), all are returned: nothing in the names says which is meant.
+
+    ``table_name_prefix`` is ``None`` for an exact match and the removed prefix
+    otherwise, so the caller can lower the score and say why.
     """
     if not prefix:
         return []
-    candidates: list[tuple[str, str, bool]] = []
     target_names = {prefix, _pluralize(prefix), _singularize(prefix)}
-    for table_name, table in schema.tables.items():
-        if table_name.lower() not in target_names:
+
+    exact: list[str] = []
+    prefixed: list[tuple[str, str]] = []  # (table_name, its prefix)
+    for table_name in schema.tables:
+        if not _exact_name_forms(table_name).isdisjoint(target_names):
+            exact.append(table_name)
             continue
-        for col_name, is_pk in _single_column_candidate_keys(table):
-            candidates.append((table_name, col_name, is_pk))
-    return candidates
+        split = _table_name_prefix(table_name)
+        if split is not None and split[1] in target_names:
+            prefixed.append((table_name, split[0]))
+
+    chosen: list[tuple[str, Optional[str]]]
+    if exact:
+        chosen = [(t, None) for t in exact]
+    else:
+        source_split = _table_name_prefix(source_table)
+        same_copy = [
+            (t, p) for t, p in prefixed if source_split is not None and p == source_split[0]
+        ]
+        reference = [(t, p) for t, p in prefixed if p in _REFERENCE_TABLE_PREFIXES]
+        chosen = list(same_copy or reference or prefixed)
+
+    return [
+        (table_name, col_name, is_pk, table_prefix)
+        for table_name, table_prefix in chosen
+        for col_name, is_pk in _single_column_candidate_keys(schema.tables[table_name])
+    ]
 
 
 from .naming import pluralize as _pluralize  # noqa: E402
@@ -715,7 +949,6 @@ def _types_compatible(a: Column, b: Column) -> bool:
 
 def _find_composite_candidates(
     schema: Schema,
-    single_candidates: list[InferredForeignKey],  # kept for future use (e.g. evidence merging)
     declared_index: dict[str, set[tuple[str, ...]]],
 ) -> list[InferredForeignKey]:
     """Directly scan the schema for composite FK candidates.
@@ -736,7 +969,6 @@ def _find_composite_candidates(
     unrelated to its parents, e.g. ``enrollments`` referencing
     ``course_offerings``).
     """
-    del single_candidates  # parameter reserved for future evidence merging
     out: list[InferredForeignKey] = []
 
     targets = [
@@ -744,17 +976,37 @@ def _find_composite_candidates(
         for name, tbl in schema.tables.items()
         for key_names, is_pk in _multi_column_candidate_keys(tbl)
     ]
+    # #81: which multi-column keys each copy holds, to tell a twin from a real reference.
+    keys_by_copy: dict[str, set[frozenset[str]]] = {}
+    for name, _, key_names, _ in targets:
+        copy = _copy_of(name)
+        if copy is not None:
+            keys_by_copy.setdefault(copy, set()).add(frozenset(k.lower() for k in key_names))
+
     for foreign_table, foreign, key_names, is_pk in targets:
         maybe_pk_cols = [_find_col(foreign, k) for k in key_names]
         if any(pc is None for pc in maybe_pk_cols):
             continue
         pk_cols = cast("list[Column]", maybe_pk_cols)
+        foreign_copy = _copy_of(foreign_table)
+        key_signature = frozenset(k.lower() for k in key_names)
 
         for local_table, local in schema.tables.items():
             if local_table == foreign_table:
                 continue
             if _same_partition_family(schema, local_table, foreign_table):
                 continue  # a parent and its partition are the same table
+            local_copy = _copy_of(local_table)
+            if (
+                local_copy is not None
+                and foreign_copy is not None
+                and local_copy != foreign_copy
+                and key_signature in keys_by_copy.get(local_copy, set())
+            ):
+                # #81: the local table's own copy holds this same key — often the local
+                # table itself, as `new_film_actor` does against `old_film_actor` — so
+                # reaching into the other copy is matching a table against its twin.
+                continue
             local_pk_set = set(local.primary_key)
             # Require every PK column name to be present in the local
             # table as a non-PK-only column (it may still participate
@@ -774,13 +1026,6 @@ def _find_composite_candidates(
             if not ok:
                 continue
 
-            # Skip if the local table's single-column PK is exactly one
-            # of the pieces (rare but would be a self-inconsistent match).
-            if len(local.primary_key) == 1 and local.primary_key[0] in {pc.name for pc in pk_cols}:
-                # Only treat as composite if *all* pieces are present,
-                # which the loop above already verified.
-                pass
-
             columns = [pc.name for pc in pk_cols]
             foreign_columns = list(key_names)
             if tuple(sorted(columns)) in declared_index.get(local_table, set()):
@@ -799,14 +1044,8 @@ def _find_composite_candidates(
                 for lc, pc in zip(matched, pk_cols)
                 if lc.data_type.strip().lower() == pc.data_type.strip().lower()
             )
-            # Penalize matches where the local table also has a plain
-            # "id" column that looks like it already points elsewhere —
-            # the composite is still a valid suggestion but less sure.
             confidence = min(1.0, base + nn_bonus + same_type_bonus)
-            # Exclude local tables that are obviously unrelated (no
-            # shared column names outside the composite pieces) only if
-            # confidence ended up low — we keep clean composite matches
-            # regardless.
+            # A junction table whose own PK is exactly the composite is a sure match.
             if local_pk_set == set(columns):
                 confidence = min(1.0, confidence + 0.05)
             if not is_pk:
@@ -851,7 +1090,7 @@ def _apply_sampler(
                 table=c.table,
                 column=lcol,
                 foreign_table=c.foreign_table,
-                error=str(err),
+                error=_masked(sampler, err),
             )
             return c  # keep candidate; sampler noise shouldn't drop it
         if score is None:
@@ -920,8 +1159,7 @@ class PostgresValueSampler:
     Usage::
 
         sampler = PostgresValueSampler(conn_str, schema_name="public", limit=10_000)
-        infer_foreign_keys(schema, options=InferenceOptions(sample_overlap=True),
-                           sampler=sampler)
+        infer_foreign_keys(schema, sampler=sampler)
 
     The sampler is resilient: any exception from psycopg gets caught
     and surfaced as ``None`` so the name-based score still wins. Call
@@ -1019,7 +1257,7 @@ class PostgresValueSampler:
         try:
             conn = self._conn_lazy()
         except Exception as err:  # noqa: BLE001
-            self._connect_error = str(err)
+            self._connect_error = _masked(self, err)
             logger.warning(
                 f"{what}_connect_failed",
                 error=self._connect_error,
@@ -1033,24 +1271,17 @@ class PostgresValueSampler:
                 row = cur.fetchone()
             return tuple(row) if row else None
         except Exception as err:  # noqa: BLE001
-            logger.warning(f"{what}_query_failed", error=str(err))
+            logger.warning(f"{what}_query_failed", error=_masked(self, err))
             try:
                 conn.rollback()  # a failed statement poisons the transaction otherwise
             except Exception:  # noqa: BLE001
                 pass
             return None
 
-    @staticmethod
-    def _qi(name: str) -> str:
-        """Quote an identifier, doubling any embedded quote.
-
-        Names come from the catalog, so this is about correctness rather than
-        injection: a column legitimately named ``a"b`` produced a syntax error, the
-        query was caught, and the probe reported "could not evaluate" — so that
-        table's key could never be found and nothing said why. The DuckDB and
-        Snowflake samplers already quote this way.
-        """
-        return '"' + name.replace('"', '""') + '"'
+    # Doubling an embedded quote is about correctness, not injection (names come from
+    # the catalog): a column legitimately named ``a"b`` broke the query, the probe
+    # reported "could not evaluate", and that table's key could never be found.
+    _qi = staticmethod(quote_ansi)
 
     def _qt(self, table: str) -> str:
         return f"{self._qi(self.schema_name)}.{self._qi(table)}"
@@ -1088,8 +1319,8 @@ class PostgresValueSampler:
         # Normalizing means a second full scan of the referenced column, so it runs
         # only when the strict score leaves the outcome open (_STRICT_IS_CONCLUSIVE).
         def q(norm: bool) -> str:
-            # The strict pass is byte-for-byte the query 0.9.1 ran, so a healthy
-            # foreign key costs exactly what it used to.
+            # The strict pass costs what 0.9.1's did. NULLIF, not GREATEST: an empty
+            # local sample is "not evaluated", never a zero overlap, which vetoes (#52).
             lk = f"lower(btrim({self._qi(local_column)}::text))" if norm else self._qi(local_column)
             fk_ = f"lower(btrim({self._qi(foreign_column)}::text))" if norm else self._qi(foreign_column)
             return f"""
@@ -1106,7 +1337,7 @@ class PostgresValueSampler:
                 )
                 SELECT
                     COUNT(*) FILTER (WHERE f.v IS NOT NULL)::float
-                        / GREATEST(COUNT(*), 1)::float AS overlap
+                        / NULLIF(COUNT(*), 0)::float AS overlap
                 FROM l
                 LEFT JOIN f ON l.v = f.v
             """  # noqa: S608 - identifiers are quoted with " and schema is from catalog
@@ -1114,9 +1345,11 @@ class PostgresValueSampler:
         row = self._execute(q(False), (self.limit,), what="fk_sampler")
         if not row:
             return None
-        exact = None if row[0] is None else float(row[0])
+        if row[0] is None:
+            return None  # no non-null local value: nothing to compare, and no budget to spend
+        exact = float(row[0])
         if _conclusive(exact):
-            return Overlap(exact, normalized=False)  # type: ignore[arg-type]
+            return Overlap(exact, normalized=False)
         row = self._execute(q(True), (self.limit,), what="fk_sampler")
         norm = None if not row or row[0] is None else float(row[0])
         return _better(exact, norm)
@@ -1202,7 +1435,7 @@ class PostgresValueSampler:
                 WHERE {self._qi(column)} IS NOT NULL
                 LIMIT %s
             )
-            SELECT COUNT(DISTINCT v)::float / GREATEST(COUNT(*), 1)::float FROM s
+            SELECT COUNT(DISTINCT v)::float / NULLIF(COUNT(*), 0)::float FROM s
         """  # noqa: S608 - identifiers are quoted; schema is from the catalog
         return self._scalar(q, (self.limit,))
 
@@ -1223,7 +1456,7 @@ class PostgresValueSampler:
                 WHERE {not_null}
                 GROUP BY {det}
             )
-            SELECT COALESCE(AVG(CASE WHEN dcount <= 1 THEN 1.0 ELSE 0.0 END), 0)::float
+            SELECT AVG(CASE WHEN dcount <= 1 THEN 1.0 ELSE 0.0 END)::float
             FROM g
         """  # noqa: S608 - identifiers are quoted; schema is from the catalog
         return self._scalar(q, (self.limit,))
@@ -1236,28 +1469,233 @@ class PostgresValueSampler:
                 WHERE {self._qi(column)} IS NOT NULL
                 LIMIT %s
             )
-            SELECT COALESCE(AVG(CASE WHEN strpos(v, %s) > 0 THEN 1.0 ELSE 0.0 END), 0)::float
+            SELECT AVG(CASE WHEN strpos(v::text, %s) > 0 THEN 1.0 ELSE 0.0 END)::float
             FROM s
         """  # noqa: S608 - identifiers are quoted; schema is from the catalog
         return self._scalar(q, (self.limit, delimiter))
 
 
+# ── Shared SQL sampler plumbing ──────────────────────────────────────
+
+
+_S = TypeVar("_S", bound="_SqlSampler")
+
+
+class _SqlSampler:
+    """Connection plumbing the SQL value samplers share (#59).
+
+    A subclass supplies ``_conn_lazy`` and its dialect's SQL. :meth:`_row` runs one query
+    and returns the first row, or ``None`` when it could not connect or run (logged as
+    ``<_log_name>_connect_failed`` / ``_query_failed``): a probe that cannot measure
+    answers "not evaluated", never a number. :meth:`_two_pass` is the strict-then-normalized
+    overlap decision (#12). Postgres and Snowflake keep their own governed query paths.
+    """
+
+    #: Prefix of this sampler's log events.
+    _log_name = "sql_sampler"
+    _conn: Any = None
+
+    def _conn_lazy(self) -> Any:  # pragma: no cover - every subclass overrides it
+        raise NotImplementedError
+
+    def close(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._conn = None
+
+    def __enter__(self: _S) -> _S:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def _fetch_first(self, conn: Any, query: str, params: tuple) -> Optional[tuple]:
+        """The first row of ``query``, through a DB-API cursor."""
+        cur = conn.cursor()
+        try:
+            if params:
+                cur.execute(query, params)
+            else:
+                cur.execute(query)
+            row = cur.fetchone()
+        finally:
+            cur.close()
+        return tuple(row) if row else None
+
+    def _row(self, query: str, params: tuple) -> Optional[tuple]:
+        """Run ``query`` and return its first row, or ``None`` if it could not run."""
+        try:
+            conn = self._conn_lazy()
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"{self._log_name}_connect_failed", error=_masked(self, err))
+            return None
+        try:
+            return self._fetch_first(conn, query, params)
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"{self._log_name}_query_failed", error=_masked(self, err))
+            return None
+
+    def _scalar(self, query: str, params: tuple) -> SamplerResult:
+        row = self._row(query, params)
+        if not row or row[0] is None:
+            return None
+        return float(row[0])
+
+    @staticmethod
+    def _two_pass(run: Callable[[bool], Optional[float]]) -> SamplerResult:
+        """Strict overlap, then the normalized one only when the strict is inconclusive.
+
+        ``None`` from the strict pass (a failed query, or no non-null local value) means
+        the pair was not evaluated, which is not a zero: zero is the veto (#52).
+        """
+        exact = run(False)
+        if exact is None:
+            return None
+        if _conclusive(exact):
+            return Overlap(exact, normalized=False)
+        return _better(exact, run(True))
+
+
+class _DerivedTableSampler(_SqlSampler):
+    """The MySQL and Databricks measurements, written once (#59).
+
+    Neither has a ``FILTER (WHERE …)`` aggregate, so the overlap fraction is a
+    ``SUM(CASE WHEN …)`` over a ``LEFT JOIN`` of two distinct-valued derived tables; only
+    the local side is bounded (#10). The dialects differ in four places, and a subclass
+    overrides only those: :meth:`_qt` (table name), :meth:`_as_text` (text cast),
+    :meth:`_limit` (row cap and its parameters) and :attr:`_strict_on` (the strict join).
+    """
+
+    #: The strict pass's join condition. The normalized pass has folded case already.
+    _strict_on = "l.v = f.v"
+    schema_name: str
+    limit: int
+
+    _qi = staticmethod(quote_backtick)
+
+    def _qt(self, table: str) -> str:
+        return f"{self._qi(self.schema_name)}.{self._qi(table)}"
+
+    def _as_text(self, expr: str) -> str:
+        return f"CAST({expr} AS CHAR)"
+
+    def _limit(self) -> tuple[str, tuple]:
+        return "LIMIT %s", (self.limit,)
+
+    def __call__(
+        self,
+        local_table: str,
+        local_column: str,
+        foreign_table: str,
+        foreign_column: str,
+    ) -> SamplerResult:
+        """Return the fraction of distinct local values present in the
+        foreign column, or ``None`` if the query failed."""
+        # Issue #10: the local side is bounded (an estimate is fair); the referenced
+        # side is not. Comparing against a sampled parent is a different question, and
+        # a valid FK into a table larger than the bound would score near zero.
+        # Issue #12: a key differing only in case or padding must not read as absent.
+        # The normalized pass is a second scan of the referenced column, so it runs
+        # only when the strict score leaves the outcome open.
+        lc, fc = self._qi(local_column), self._qi(foreign_column)
+        limit, params = self._limit()
+
+        def run(norm: bool) -> Optional[float]:
+            lk = f"LOWER(TRIM({self._as_text(lc)}))" if norm else lc
+            fk_ = f"LOWER(TRIM({self._as_text(fc)}))" if norm else fc
+            on = "l.v = f.v" if norm else self._strict_on
+            q = f"""
+                SELECT SUM(CASE WHEN f.v IS NOT NULL THEN 1 ELSE 0 END)
+                           / GREATEST(COUNT(*), 1) AS overlap
+                FROM (
+                    SELECT DISTINCT {lk} AS v
+                    FROM {self._qt(local_table)}
+                    WHERE {lc} IS NOT NULL
+                    {limit}
+                ) l
+                LEFT JOIN (
+                    SELECT DISTINCT {fk_} AS v
+                    FROM {self._qt(foreign_table)}
+                    WHERE {fc} IS NOT NULL
+                ) f ON {on}
+            """  # noqa: S608 - identifiers are backtick-quoted; the limit is an int we own
+            row = self._row(q, params)
+            return None if not row or row[0] is None else float(row[0])
+
+        return self._two_pass(run)
+
+    # ── Denormalization probes (PRD Phase 11) ──────────────────────
+
+    def distinct_ratio(self, table: str, column: str) -> SamplerResult:
+        limit, params = self._limit()
+        q = f"""
+            SELECT COUNT(DISTINCT v) / NULLIF(COUNT(*), 0) AS ratio
+            FROM (
+                SELECT {self._qi(column)} AS v
+                FROM {self._qt(table)}
+                WHERE {self._qi(column)} IS NOT NULL
+                {limit}
+            ) s
+        """  # noqa: S608 - identifiers are backtick-quoted; the limit is an int we own
+        return self._scalar(q, params)
+
+    def group_single_valued(
+        self, table: str, determinant_columns: list[str], dependent_column: str
+    ) -> SamplerResult:
+        limit, params = self._limit()
+        det = ", ".join(self._qi(c) for c in determinant_columns)
+        not_null = " AND ".join(f"{self._qi(c)} IS NOT NULL" for c in determinant_columns)
+        q = f"""
+            SELECT AVG(CASE WHEN dcount <= 1 THEN 1.0 ELSE 0.0 END) AS frac
+            FROM (
+                SELECT COUNT(DISTINCT dep) AS dcount
+                FROM (
+                    SELECT {det}, {self._qi(dependent_column)} AS dep
+                    FROM {self._qt(table)}
+                    {limit}
+                ) s
+                WHERE {not_null}
+                GROUP BY {det}
+            ) g
+        """  # noqa: S608 - identifiers are backtick-quoted; the limit is an int we own
+        return self._scalar(q, params)
+
+    def delimiter_rate(self, table: str, column: str, delimiter: str) -> SamplerResult:
+        limit, params = self._limit()
+        q = f"""
+            SELECT AVG(CASE WHEN LOCATE(%s, v) > 0 THEN 1.0 ELSE 0.0 END) AS rate
+            FROM (
+                SELECT {self._qi(column)} AS v
+                FROM {self._qt(table)}
+                WHERE {self._qi(column)} IS NOT NULL
+                {limit}
+            ) s
+        """  # noqa: S608 - identifiers are backtick-quoted; the limit is an int we own
+        return self._scalar(q, (delimiter, *params))
+
+
 # ── Concrete MySQL value sampler ────────────────────────────────────
 
 
-class MySQLValueSampler:
+class MySQLValueSampler(_DerivedTableSampler):
     """Sampler that computes FK value-overlap ratios via MySQL / MariaDB.
 
-    The MySQL analog of :class:`PostgresValueSampler`. MySQL has no
-    ``FILTER (WHERE …)`` aggregate, so the overlap fraction is computed with
-    ``SUM(CASE WHEN … )`` over a ``LEFT JOIN`` of two bounded, distinct-valued
-    derived tables (default 10k rows per side).
+    The MySQL analog of :class:`PostgresValueSampler`; its SQL is
+    :class:`_DerivedTableSampler`'s (default 10k rows on the local side).
 
     The database to query is taken from the connection string's path
     component; a non-default ``schema_name`` overrides it. The sampler is
     resilient: any driver error is logged and surfaced as ``None`` so the
     name-based score still wins. Call :meth:`close` to release the connection.
     """
+
+    _log_name = "mysql_sampler"
+    # BINARY on the strict join so the measurement does not depend on the server's
+    # collation, which is often case-insensitive.
+    _strict_on = "BINARY l.v = BINARY f.v"
 
     def __init__(
         self,
@@ -1286,163 +1724,11 @@ class MySQLValueSampler:
             self._conn = pymysql.connect(**self._connect_params)
         return self._conn
 
-    def close(self) -> None:
-        if self._conn is not None:
-            try:
-                self._conn.close()
-            except Exception:  # noqa: BLE001
-                pass
-            self._conn = None
-
-    def __enter__(self) -> "MySQLValueSampler":
-        return self
-
-    def __exit__(self, *exc) -> None:
-        self.close()
-
-    def _qi(self, name: str) -> str:
-        return "`" + name.replace("`", "``") + "`"
-
-    def __call__(
-        self,
-        local_table: str,
-        local_column: str,
-        foreign_table: str,
-        foreign_column: str,
-    ) -> SamplerResult:
-        """Return the fraction of distinct local values present in the
-        foreign column, or ``None`` if the query failed."""
-        try:
-            conn = self._conn_lazy()
-        except Exception as err:  # noqa: BLE001
-            logger.warning("fk_sampler_connect_failed", error=str(err))
-            return None
-
-        db = self._qi(self.schema_name)
-        # Issue #10: the local side is bounded (an estimate is fair); the referenced
-        # side is not. Comparing against a sampled parent is a different question, and
-        # a valid FK into a table larger than the bound would score near zero.
-        # Issue #12: a key differing only in case or padding must not read as absent.
-        # The strict pass is forced binary because MySQL's default collation is often
-        # case-insensitive — the answer must not depend on how this server was
-        # configured. The normalized pass is a second scan of the referenced column,
-        # so it runs only when the strict score leaves the outcome open.
-        def q(norm: bool) -> str:
-            lc, fc = self._qi(local_column), self._qi(foreign_column)
-            lk = f"LOWER(TRIM(CAST({lc} AS CHAR)))" if norm else lc
-            fk_ = f"LOWER(TRIM(CAST({fc} AS CHAR)))" if norm else fc
-            # BINARY on the strict join so the measurement does not depend on the
-            # server's collation; the normalized pass has already folded case away.
-            on = "l.v = f.v" if norm else "BINARY l.v = BINARY f.v"
-            return f"""
-                SELECT SUM(CASE WHEN f.v IS NOT NULL THEN 1 ELSE 0 END)
-                           / GREATEST(COUNT(*), 1) AS overlap
-                FROM (
-                    SELECT DISTINCT {lk} AS v
-                    FROM {db}.{self._qi(local_table)}
-                    WHERE {lc} IS NOT NULL
-                    LIMIT %s
-                ) l
-                LEFT JOIN (
-                    SELECT DISTINCT {fk_} AS v
-                    FROM {db}.{self._qi(foreign_table)}
-                    WHERE {fc} IS NOT NULL
-                ) f ON {on}
-            """  # noqa: S608 - identifiers are backtick-quoted; db is from the catalog
-
-        try:
-            with conn.cursor() as cur:
-                cur.execute(q(False), (self.limit,))
-                row = cur.fetchone()
-                if not row:
-                    return None
-                exact = None if row[0] is None else float(row[0])
-                if _conclusive(exact):
-                    return Overlap(exact, normalized=False)  # type: ignore[arg-type]
-                cur.execute(q(True), (self.limit,))
-                row = cur.fetchone()
-                norm = None if not row or row[0] is None else float(row[0])
-                return _better(exact, norm)
-        except Exception as err:  # noqa: BLE001
-            logger.warning(
-                "fk_sampler_query_failed",
-                local=f"{local_table}.{local_column}",
-                foreign=f"{foreign_table}.{foreign_column}",
-                error=str(err),
-            )
-            return None
-
-    # ── Denormalization probes (PRD Phase 11) ──────────────────────
-
-    def _scalar(self, query: str, params: tuple) -> SamplerResult:
-        try:
-            conn = self._conn_lazy()
-        except Exception as err:  # noqa: BLE001
-            logger.warning("denorm_sampler_connect_failed", error=str(err))
-            return None
-        try:
-            with conn.cursor() as cur:
-                cur.execute(query, params)
-                row = cur.fetchone()
-            if not row or row[0] is None:
-                return None
-            return float(row[0])
-        except Exception as err:  # noqa: BLE001
-            logger.warning("denorm_sampler_query_failed", error=str(err))
-            return None
-
-    def distinct_ratio(self, table: str, column: str) -> SamplerResult:
-        db = self._qi(self.schema_name)
-        q = f"""
-            SELECT COUNT(DISTINCT v) / GREATEST(COUNT(*), 1) AS ratio
-            FROM (
-                SELECT {self._qi(column)} AS v
-                FROM {db}.{self._qi(table)}
-                WHERE {self._qi(column)} IS NOT NULL
-                LIMIT %s
-            ) s
-        """  # noqa: S608 - identifiers are backtick-quoted; db is from the catalog
-        return self._scalar(q, (self.limit,))
-
-    def group_single_valued(
-        self, table: str, determinant_columns: list[str], dependent_column: str
-    ) -> SamplerResult:
-        db = self._qi(self.schema_name)
-        det = ", ".join(self._qi(c) for c in determinant_columns)
-        not_null = " AND ".join(f"{self._qi(c)} IS NOT NULL" for c in determinant_columns)
-        q = f"""
-            SELECT AVG(CASE WHEN dcount <= 1 THEN 1.0 ELSE 0.0 END) AS frac
-            FROM (
-                SELECT COUNT(DISTINCT dep) AS dcount
-                FROM (
-                    SELECT {det}, {self._qi(dependent_column)} AS dep
-                    FROM {db}.{self._qi(table)}
-                    LIMIT %s
-                ) s
-                WHERE {not_null}
-                GROUP BY {det}
-            ) g
-        """  # noqa: S608 - identifiers are backtick-quoted; db is from the catalog
-        return self._scalar(q, (self.limit,))
-
-    def delimiter_rate(self, table: str, column: str, delimiter: str) -> SamplerResult:
-        db = self._qi(self.schema_name)
-        q = f"""
-            SELECT AVG(CASE WHEN LOCATE(%s, v) > 0 THEN 1.0 ELSE 0.0 END) AS rate
-            FROM (
-                SELECT {self._qi(column)} AS v
-                FROM {db}.{self._qi(table)}
-                WHERE {self._qi(column)} IS NOT NULL
-                LIMIT %s
-            ) s
-        """  # noqa: S608 - identifiers are backtick-quoted; db is from the catalog
-        return self._scalar(q, (delimiter, self.limit))
-
 
 # ── Concrete SQL Server value sampler ───────────────────────────────
 
 
-class SQLServerValueSampler:
+class SQLServerValueSampler(_SqlSampler):
     """Sampler that computes FK value-overlap ratios via Microsoft SQL Server.
 
     The SQL Server analog of :class:`MySQLValueSampler`, using T-SQL ``TOP (n)``
@@ -1468,6 +1754,8 @@ class SQLServerValueSampler:
         self.schema_name = "dbo" if schema_name in _DEFAULT_SCHEMA_SENTINELS else schema_name
         self._conn = None
 
+    _log_name = "sqlserver_sampler"
+
     def _conn_lazy(self):
         if self._conn is None:
             from .connectors.mssql import _load_pymssql
@@ -1476,22 +1764,7 @@ class SQLServerValueSampler:
             self._conn = pymssql.connect(**self._connect_params)
         return self._conn
 
-    def close(self) -> None:
-        if self._conn is not None:
-            try:
-                self._conn.close()
-            except Exception:  # noqa: BLE001
-                pass
-            self._conn = None
-
-    def __enter__(self) -> "SQLServerValueSampler":
-        return self
-
-    def __exit__(self, *exc) -> None:
-        self.close()
-
-    def _qi(self, name: str) -> str:
-        return "[" + name.replace("]", "]]") + "]"
+    _qi = staticmethod(quote_bracket)
 
     def __call__(
         self,
@@ -1502,12 +1775,6 @@ class SQLServerValueSampler:
     ) -> SamplerResult:
         """Return the fraction of distinct local values present in the
         foreign column, or ``None`` if the query failed."""
-        try:
-            conn = self._conn_lazy()
-        except Exception as err:  # noqa: BLE001
-            logger.warning("fk_sampler_connect_failed", error=str(err))
-            return None
-
         s = self._qi(self.schema_name)
         # Issue #10: the local side is bounded (an estimate is fair); the referenced
         # side is not. Comparing against a sampled parent is a different question, and
@@ -1548,52 +1815,13 @@ class SQLServerValueSampler:
                 ) f ON {on}
             """  # noqa: S608 - identifiers are bracket-quoted; schema is from the catalog
 
-        try:
-            cur = conn.cursor()
-            try:
-                cur.execute(q(False), (self.limit,))
-                row = cur.fetchone()
-                if not row:
-                    return None
-                exact = None if row[0] is None else float(row[0])
-                if _conclusive(exact):
-                    return Overlap(exact, normalized=False)  # type: ignore[arg-type]
-                cur.execute(q(True), (self.limit,))
-                row = cur.fetchone()
-                norm = None if not row or row[0] is None else float(row[0])
-            finally:
-                cur.close()
-            return _better(exact, norm)
-        except Exception as err:  # noqa: BLE001
-            logger.warning(
-                "fk_sampler_query_failed",
-                local=f"{local_table}.{local_column}",
-                foreign=f"{foreign_table}.{foreign_column}",
-                error=str(err),
-            )
-            return None
+        def run(norm: bool) -> Optional[float]:
+            row = self._row(q(norm), (self.limit,))
+            return None if not row or row[0] is None else float(row[0])
+
+        return self._two_pass(run)
 
     # ── Denormalization probes (PRD Phase 11) ──────────────────────
-
-    def _scalar(self, query: str, params: tuple) -> SamplerResult:
-        try:
-            conn = self._conn_lazy()
-        except Exception as err:  # noqa: BLE001
-            logger.warning("denorm_sampler_connect_failed", error=str(err))
-            return None
-        try:
-            cur = conn.cursor()
-            try:
-                cur.execute(query, params)
-                row = cur.fetchone()
-            finally:
-                cur.close()
-            if not row or row[0] is None:
-                return None
-            return float(row[0])
-        except Exception as err:  # noqa: BLE001
-            logger.warning("denorm_sampler_query_failed", error=str(err))
-            return None
 
     def distinct_ratio(self, table: str, column: str) -> SamplerResult:
         s = self._qi(self.schema_name)
@@ -1643,7 +1871,7 @@ class SQLServerValueSampler:
 # ── Concrete Databricks value sampler ───────────────────────────────
 
 
-class DatabricksValueSampler:
+class DatabricksValueSampler(_DerivedTableSampler):
     """Sampler that computes FK value-overlap ratios via Databricks SQL.
 
     Value overlap matters more on Databricks than anywhere else: Unity Catalog
@@ -1651,9 +1879,7 @@ class DatabricksValueSampler:
     undeclared one is invisible to the catalog. Sampling is the only evidence
     that two columns actually join.
 
-    Spark SQL has no ``FILTER (WHERE …)`` aggregate, so — like
-    :class:`MySQLValueSampler` — the overlap fraction is a ``SUM(CASE WHEN …)``
-    over a ``LEFT JOIN`` of two bounded, distinct-valued subqueries. Tables are
+    The SQL is :class:`_DerivedTableSampler`'s, as for MySQL. Tables are
     addressed with Unity Catalog's three-level ``catalog.schema.table`` name.
     Row limits are inlined rather than bound, because Spark SQL requires a
     constant in ``LIMIT``; they are ints under our control, never user text.
@@ -1661,6 +1887,8 @@ class DatabricksValueSampler:
     Any driver error is logged and surfaced as ``None`` so the name-based score
     still wins. Call :meth:`close` to release the connection.
     """
+
+    _log_name = "databricks_sampler"
 
     def __init__(
         self,
@@ -1698,156 +1926,21 @@ class DatabricksValueSampler:
             )
         return self._conn
 
-    def close(self) -> None:
-        if self._conn is not None:
-            try:
-                self._conn.close()
-            except Exception:  # noqa: BLE001
-                pass
-            self._conn = None
-
-    def __enter__(self) -> "DatabricksValueSampler":
-        return self
-
-    def __exit__(self, *exc) -> None:
-        self.close()
-
-    def _qi(self, name: str) -> str:
-        return "`" + name.replace("`", "``") + "`"
-
     def _qt(self, table: str) -> str:
         """Fully-qualified ``catalog.schema.table``."""
         return f"{self._qi(self.catalog)}.{self._qi(self.schema_name)}.{self._qi(table)}"
 
-    def __call__(
-        self,
-        local_table: str,
-        local_column: str,
-        foreign_table: str,
-        foreign_column: str,
-    ) -> SamplerResult:
-        """Return the fraction of distinct local values present in the
-        foreign column, or ``None`` if the query failed."""
-        # Issue #10: the local side is bounded (an estimate is fair); the referenced
-        # side is not. Comparing against a sampled parent is a different question, and
-        # a valid FK into a table larger than the bound would score near zero.
-        # Issue #12: a key differing only in case or padding must not read as absent.
-        # The normalized pass rescans the referenced column, so it runs only when the
-        # strict score leaves the outcome open (_STRICT_IS_CONCLUSIVE).
-        lc, fc = self._qi(local_column), self._qi(foreign_column)
+    def _as_text(self, expr: str) -> str:
+        return f"CAST({expr} AS STRING)"
 
-        def run(norm: bool) -> Optional[float]:
-            lk = f"LOWER(TRIM(CAST({lc} AS STRING)))" if norm else lc
-            fk_ = f"LOWER(TRIM(CAST({fc} AS STRING)))" if norm else fc
-            q = f"""
-                SELECT SUM(CASE WHEN f.v IS NOT NULL THEN 1 ELSE 0 END)
-                           / GREATEST(COUNT(*), 1) AS overlap
-                FROM (
-                    SELECT DISTINCT {lk} AS v
-                    FROM {self._qt(local_table)}
-                    WHERE {lc} IS NOT NULL
-                    LIMIT {self.limit}
-                ) l
-                LEFT JOIN (
-                    SELECT DISTINCT {fk_} AS v
-                    FROM {self._qt(foreign_table)}
-                    WHERE {fc} IS NOT NULL
-                ) f ON l.v = f.v
-            """  # noqa: S608 - identifiers are backtick-quoted; limit is an int we own
-            row = self._row(q, ())
-            return None if not row or row[0] is None else float(row[0])
-
-        exact = run(False)
-        if exact is None:
-            logger.warning(
-                "fk_sampler_query_failed",
-                local=f"{local_table}.{local_column}",
-                foreign=f"{foreign_table}.{foreign_column}",
-            )
-            return None
-        if _conclusive(exact):
-            return Overlap(exact, normalized=False)
-        return _better(exact, run(True))
-
-    # ── Denormalization probes (PRD Phase 11) ──────────────────────
-
-    def _row(self, query: str, params: tuple) -> Optional[tuple]:
-        """Run ``query`` and return its first row, or ``None`` if it could not run."""
-        try:
-            conn = self._conn_lazy()
-        except Exception as err:  # noqa: BLE001
-            logger.warning("databricks_sampler_connect_failed", error=str(err))
-            return None
-        try:
-            cur = conn.cursor()
-            try:
-                if params:
-                    cur.execute(query, params)
-                else:
-                    cur.execute(query)
-                row = cur.fetchone()
-            finally:
-                cur.close()
-            return tuple(row) if row else None
-        except Exception as err:  # noqa: BLE001
-            logger.warning("databricks_sampler_query_failed", error=str(err))
-            return None
-
-    def _scalar(self, query: str, params: tuple) -> SamplerResult:
-        row = self._row(query, params)
-        if not row or row[0] is None:
-            return None
-        return float(row[0])
-
-    def distinct_ratio(self, table: str, column: str) -> SamplerResult:
-        q = f"""
-            SELECT COUNT(DISTINCT v) / GREATEST(COUNT(*), 1) AS ratio
-            FROM (
-                SELECT {self._qi(column)} AS v
-                FROM {self._qt(table)}
-                WHERE {self._qi(column)} IS NOT NULL
-                LIMIT {self.limit}
-            ) s
-        """  # noqa: S608 - identifiers are backtick-quoted; limit is an int we own
-        return self._scalar(q, ())
-
-    def group_single_valued(
-        self, table: str, determinant_columns: list[str], dependent_column: str
-    ) -> SamplerResult:
-        det = ", ".join(self._qi(c) for c in determinant_columns)
-        not_null = " AND ".join(f"{self._qi(c)} IS NOT NULL" for c in determinant_columns)
-        q = f"""
-            SELECT AVG(CASE WHEN dcount <= 1 THEN 1.0 ELSE 0.0 END) AS frac
-            FROM (
-                SELECT COUNT(DISTINCT dep) AS dcount
-                FROM (
-                    SELECT {det}, {self._qi(dependent_column)} AS dep
-                    FROM {self._qt(table)}
-                    LIMIT {self.limit}
-                ) s
-                WHERE {not_null}
-                GROUP BY {det}
-            ) g
-        """  # noqa: S608 - identifiers are backtick-quoted; limit is an int we own
-        return self._scalar(q, ())
-
-    def delimiter_rate(self, table: str, column: str, delimiter: str) -> SamplerResult:
-        q = f"""
-            SELECT AVG(CASE WHEN LOCATE(%s, v) > 0 THEN 1.0 ELSE 0.0 END) AS rate
-            FROM (
-                SELECT {self._qi(column)} AS v
-                FROM {self._qt(table)}
-                WHERE {self._qi(column)} IS NOT NULL
-                LIMIT {self.limit}
-            ) s
-        """  # noqa: S608 - identifiers are backtick-quoted; limit is an int we own
-        return self._scalar(q, (delimiter,))
+    def _limit(self) -> tuple[str, tuple]:
+        return f"LIMIT {int(self.limit)}", ()
 
 
 # ── Concrete DuckDB value sampler ───────────────────────────────────
 
 
-class DuckDbValueSampler:
+class DuckDbValueSampler(_SqlSampler):
     """Sampler that computes FK value-overlap and denormalization probes via DuckDB.
 
     DuckDB is this project's always-on engine (see the testing matrix in
@@ -1889,25 +1982,9 @@ class DuckDbValueSampler:
             self._conn = duckdb.connect(self.connection_string, read_only=True)
         return self._conn
 
-    def close(self) -> None:
-        if self._conn is not None:
-            try:
-                self._conn.close()
-            except Exception:  # noqa: BLE001
-                pass
-            self._conn = None
-
-    def __enter__(self) -> "DuckDbValueSampler":
-        return self
-
-    def __exit__(self, *exc) -> None:
-        self.close()
-
-    #: Prefix of this sampler's log events.
     _log_name = "duckdb_sampler"
 
-    def _qi(self, name: str) -> str:
-        return '"' + name.replace('"', '""') + '"'
+    _qi = staticmethod(quote_ansi)
 
     # ── Dialect hooks: everything below them is shared with SqliteValueSampler ──
 
@@ -1915,7 +1992,7 @@ class DuckDbValueSampler:
         return f"CAST({expr} AS VARCHAR)"
 
     def _ratio(self, numerator: str, denominator: str) -> str:
-        return f"{numerator}::DOUBLE / GREATEST({denominator}, 1)::DOUBLE"
+        return f"{numerator}::DOUBLE / NULLIF({denominator}, 0)::DOUBLE"
 
     def _real(self, expr: str) -> str:
         return f"({expr})::DOUBLE"
@@ -1926,25 +2003,9 @@ class DuckDbValueSampler:
     def _qt(self, table: str) -> str:
         return f"{self._qi(self.schema_name)}.{self._qi(table)}"
 
-    def _row(self, query: str, params: tuple) -> Optional[tuple]:
-        """Run ``query`` and return its first row, or ``None`` if it could not run."""
-        try:
-            conn = self._conn_lazy()
-        except Exception as err:  # noqa: BLE001
-            logger.warning(f"{self._log_name}_connect_failed", error=str(err))
-            return None
-        try:
-            row = conn.execute(query, params).fetchone() if params else conn.execute(query).fetchone()
-            return tuple(row) if row else None
-        except Exception as err:  # noqa: BLE001
-            logger.warning(f"{self._log_name}_query_failed", error=str(err))
-            return None
-
-    def _scalar(self, query: str, params: tuple) -> SamplerResult:
-        row = self._row(query, params)
-        if not row or row[0] is None:
-            return None
-        return float(row[0])
+    def _fetch_first(self, conn: Any, query: str, params: tuple) -> Optional[tuple]:
+        row = conn.execute(query, params).fetchone() if params else conn.execute(query).fetchone()
+        return tuple(row) if row else None
 
     def __call__(
         self,
@@ -1984,17 +2045,7 @@ class DuckDbValueSampler:
             row = self._row(q, (self.limit,))
             return None if not row or row[0] is None else float(row[0])
 
-        exact = run(False)
-        if exact is None:
-            logger.warning(
-                "fk_sampler_query_failed",
-                local=f"{local_table}.{local_column}",
-                foreign=f"{foreign_table}.{foreign_column}",
-            )
-            return None
-        if _conclusive(exact):
-            return Overlap(exact, normalized=False)
-        return _better(exact, run(True))
+        return self._two_pass(run)
 
     # ── Denormalization probes ─────────────────────────────────────
 
@@ -2015,7 +2066,7 @@ class DuckDbValueSampler:
     ) -> SamplerResult:
         det = ", ".join(self._qi(c) for c in determinant_columns)
         not_null = " AND ".join(f"{self._qi(c)} IS NOT NULL" for c in determinant_columns)
-        single = self._real("COALESCE(AVG(CASE WHEN dcount <= 1 THEN 1.0 ELSE 0.0 END), 0)")
+        single = self._real("AVG(CASE WHEN dcount <= 1 THEN 1.0 ELSE 0.0 END)")
         q = f"""
             WITH s AS (
                 SELECT {det}, {self._qi(dependent_column)} AS dep
@@ -2032,8 +2083,8 @@ class DuckDbValueSampler:
         return self._scalar(q, (self.limit,))
 
     def delimiter_rate(self, table: str, column: str, delimiter: str) -> SamplerResult:
-        has = self._contains("v", "?")
-        rate = self._real(f"COALESCE(AVG(CASE WHEN {has} THEN 1.0 ELSE 0.0 END), 0)")
+        has = self._contains(self._as_text("v"), "?")  # strpos/instr refuse a non-text column
+        rate = self._real(f"AVG(CASE WHEN {has} THEN 1.0 ELSE 0.0 END)")
         q = f"""
             WITH s AS (
                 SELECT {self._qi(column)} AS v
@@ -2078,7 +2129,7 @@ class SqliteValueSampler(DuckDbValueSampler):
         return f"CAST({expr} AS TEXT)"
 
     def _ratio(self, numerator: str, denominator: str) -> str:
-        return f"CAST({numerator} AS REAL) / max({denominator}, 1)"
+        return f"CAST({numerator} AS REAL) / NULLIF({denominator}, 0)"
 
     def _real(self, expr: str) -> str:
         return f"CAST({expr} AS REAL)"
@@ -2153,34 +2204,8 @@ class CsvValueSampler:
         would otherwise score near zero. Reading one column of one CSV in full is the
         price of a correct answer, and for a file-backed source it is a cheap one.
         """
-        import polars as pl
-
-        path = self._resolve(table)
-        if path is None:
-            return None
-        try:
-            frame = pl.read_csv(
-                str(path),
-                separator=self.delimiter,
-                has_header=self.has_header,
-                columns=[column],
-                n_rows=self.limit if bounded else None,
-                infer_schema_length=0,  # read everything as Utf8 (raw text)
-            )
-        except Exception as err:  # noqa: BLE001
-            logger.warning(
-                "csv_fk_sampler_read_failed",
-                table=table,
-                column=column,
-                error=str(err),
-            )
-            return None
-        if not frame.columns:
-            return None
-        series = frame.get_column(frame.columns[0])
-        return {
-            v for v in series.to_list() if v is not None and str(v) != ""
-        }
+        series = self._text_values(table, column, bounded=bounded)
+        return None if series is None else set(series.to_list())
 
     def __call__(
         self,
@@ -2211,46 +2236,58 @@ class CsvValueSampler:
 
     # ── Denormalization probes (PRD Phase 11) ──────────────────────
 
-    def _read_columns(self, table: str, columns: list[str]):
-        """Read ``columns`` of ``table`` as raw text (type inference off), bounded
-        by ``limit``; returns a Polars frame or ``None`` if unreadable."""
+    def _read_columns(self, table: str, columns: list[str], *, bounded: bool = True):
+        """Read ``columns`` of ``table`` as raw text (type inference off), capped at
+        ``limit`` rows unless ``bounded=False``; a Polars frame, or ``None`` if unreadable.
+
+        r2g's ``CsvValueSampler`` subclass calls this too.
+        """
         import polars as pl
 
         path = self._resolve(table)
         if path is None:
             return None
         try:
-            return pl.read_csv(
+            frame = pl.read_csv(
                 str(path),
                 separator=self.delimiter,
                 has_header=self.has_header,
                 columns=columns,
-                n_rows=self.limit,
-                infer_schema_length=0,
+                n_rows=self.limit if bounded else None,
+                infer_schema_length=0,  # read everything as Utf8 (raw text)
             )
         except Exception as err:  # noqa: BLE001
-            logger.warning(
-                "csv_denorm_sampler_read_failed", table=table, columns=columns, error=str(err)
-            )
+            logger.warning("csv_sampler_read_failed", table=table, columns=columns, error=str(err))
             return None
+        return frame if frame.columns else None
 
-    def distinct_ratio(self, table: str, column: str) -> SamplerResult:
+    @staticmethod
+    def _present(frame: Any, columns: list[str]) -> Any:
+        """Rows where every one of ``columns`` holds a value (not NULL, not empty).
+
+        Filters the frame, not a Series: ``DataFrame.filter`` takes expressions while
+        ``Series.filter`` wants a boolean mask and raises on an expression. With type
+        inference off every column is text, so ``!= ""`` is a valid emptiness test.
+        """
         import polars as pl
 
-        frame = self._read_columns(table, [column])
-        if frame is None or not frame.columns:
+        for c in columns:
+            frame = frame.filter(pl.col(c).is_not_null() & (pl.col(c) != ""))
+        return frame
+
+    def _text_values(self, table: str, column: str, *, bounded: bool = True) -> Any:
+        """One column's present values as a text Series, or ``None`` if unreadable."""
+        frame = self._read_columns(table, [column], bounded=bounded)
+        if frame is None:
             return None
-        # Filter on the frame, not the Series: ``DataFrame.filter`` takes
-        # expressions while ``Series.filter`` wants a boolean mask, and passing an
-        # expression to the latter raises. Reading text with inference off means
-        # ``!= ""`` is a valid emptiness test on every column.
         name = frame.columns[0]
-        frame = frame.filter(pl.col(name).is_not_null() & (pl.col(name) != ""))
-        series = frame.get_column(name)
-        total = series.len()
-        if total == 0:
+        return self._present(frame, [name]).get_column(name)
+
+    def distinct_ratio(self, table: str, column: str) -> SamplerResult:
+        series = self._text_values(table, column)
+        if series is None or series.len() == 0:
             return None
-        return float(series.n_unique() / total)
+        return float(series.n_unique() / series.len())
 
     def group_single_valued(
         self, table: str, determinant_columns: list[str], dependent_column: str
@@ -2258,10 +2295,9 @@ class CsvValueSampler:
         import polars as pl
 
         frame = self._read_columns(table, [*determinant_columns, dependent_column])
-        if frame is None or not frame.columns:
+        if frame is None:
             return None
-        for d in determinant_columns:
-            frame = frame.filter(pl.col(d).is_not_null() & (pl.col(d) != ""))
+        frame = self._present(frame, determinant_columns)
         if frame.is_empty():
             return None
         grouped = frame.group_by(determinant_columns).agg(
@@ -2273,21 +2309,11 @@ class CsvValueSampler:
         return float(single.sum() / single.len())
 
     def delimiter_rate(self, table: str, column: str, delimiter: str) -> SamplerResult:
-        import polars as pl
-
-        frame = self._read_columns(table, [column])
-        if frame is None or not frame.columns:
-            return None
-        name = frame.columns[0]
-        # Same as distinct_ratio: filter the frame (expressions) rather than the
-        # Series (boolean mask), which raises on an expression.
-        frame = frame.filter(pl.col(name).is_not_null() & (pl.col(name) != ""))
-        series = frame.get_column(name)
-        total = series.len()
-        if total == 0:
+        series = self._text_values(table, column)
+        if series is None or series.len() == 0:
             return None
         contains = series.str.contains(delimiter, literal=True)
-        return float(contains.sum() / total)
+        return float(contains.sum() / series.len())
 
 
 # ── Concrete Snowflake value sampler (cost-governed) ──────────────────
@@ -2402,7 +2428,7 @@ class SnowflakeValueSampler:
 
     def _conn_lazy(self) -> Any:
         if self._conn is None:
-            from .connectors.snowflake import _load_snowflake_connector, _safe_connection_error
+            from .connectors.snowflake import _load_snowflake_connector
 
             params = dict(self._connect_params)
             params.setdefault("schema", self.schema_name)
@@ -2412,8 +2438,8 @@ class SnowflakeValueSampler:
             except Exception as err:
                 # ``from None``: the driver's original error can echo the password
                 # or key path, and a chained __cause__ is printed by any traceback.
-                raise RuntimeError(
-                    f"Failed to connect to Snowflake: {_safe_connection_error(err, params)}"
+                raise connection_error(
+                    "Failed to connect to Snowflake", err, secrets_in(params)
                 ) from None
         if self._owns_conn and not self._session_ready:
             self._session_ready = True
@@ -2433,7 +2459,7 @@ class SnowflakeValueSampler:
                     finally:
                         cur.close()
                 except Exception as err:  # noqa: BLE001
-                    logger.warning("snowflake_sampler_session_setting_skipped", error=str(err))
+                    logger.warning("snowflake_sampler_session_setting_skipped", error=_masked(self, err))
         return self._conn
 
     # ── governed execution ──
@@ -2456,7 +2482,7 @@ class SnowflakeValueSampler:
         except Exception as err:  # noqa: BLE001
             # One attempt per sampler: retrying per probe turns a bad credential
             # into hundreds of failed logins, enough to lock the service user out.
-            self._connect_error = str(err)
+            self._connect_error = _masked(self, err)
             logger.warning(
                 "fk_sampler_connect_failed",
                 error=self._connect_error,
@@ -2472,12 +2498,10 @@ class SnowflakeValueSampler:
             finally:
                 cur.close()
         except Exception as err:  # noqa: BLE001
-            logger.warning("snowflake_sampler_query_failed", error=str(err))
+            logger.warning("snowflake_sampler_query_failed", error=_masked(self, err))
             return None
 
-    @staticmethod
-    def _ident(name: str) -> str:
-        return '"' + name.replace('"', '""') + '"'
+    _ident = staticmethod(quote_ansi)
 
     def _table(self, table: str) -> str:
         return f"{self._ident(self.schema_name)}.{self._ident(table)}"
@@ -2584,7 +2608,7 @@ class SnowflakeValueSampler:
         return self._scalar(
             f"WITH s AS (SELECT {col} AS v FROM {self._table(table)} "  # noqa: S608
             f"WHERE {col} IS NOT NULL LIMIT %s) "
-            "SELECT COUNT(DISTINCT v) / GREATEST(COUNT(*), 1) FROM s",
+            "SELECT COUNT(DISTINCT v) / NULLIF(COUNT(*), 0) FROM s",
             (self.limit,),
         )
 
@@ -2597,7 +2621,7 @@ class SnowflakeValueSampler:
             f"WITH s AS (SELECT {det}, {self._ident(dependent_column)} AS dep "  # noqa: S608
             f"FROM {self._table(table)} LIMIT %s), "
             f"g AS (SELECT {det}, COUNT(DISTINCT dep) AS dcount FROM s WHERE {not_null} GROUP BY {det}) "
-            "SELECT COALESCE(AVG(IFF(dcount <= 1, 1.0, 0.0)), 0) FROM g",
+            "SELECT AVG(IFF(dcount <= 1, 1.0, 0.0)) FROM g",
             (self.limit,),
         )
 
@@ -2606,7 +2630,7 @@ class SnowflakeValueSampler:
         return self._scalar(
             f"WITH s AS (SELECT TO_VARCHAR({col}) AS v FROM {self._table(table)} "  # noqa: S608
             f"WHERE {col} IS NOT NULL LIMIT %s) "
-            "SELECT COALESCE(AVG(IFF(CONTAINS(v, %s), 1.0, 0.0)), 0) FROM s",
+            "SELECT AVG(IFF(CONTAINS(v, %s), 1.0, 0.0)) FROM s",
             (self.limit, delimiter),
         )
 
@@ -2681,20 +2705,16 @@ def create_value_sampler(
 
     PostgreSQL (incl. ``postgres`` / ``pg`` aliases) → :class:`PostgresValueSampler`,
     MySQL / MariaDB → :class:`MySQLValueSampler`, SQL Server →
-    :class:`SQLServerValueSampler`, DuckDB → :class:`DuckDbValueSampler`, Databricks → :class:`DatabricksValueSampler`,
+    :class:`SQLServerValueSampler`, DuckDB → :class:`DuckDbValueSampler`, SQLite →
+    :class:`SqliteValueSampler`, Databricks → :class:`DatabricksValueSampler`,
     Snowflake → :class:`SnowflakeValueSampler` (cost-governed),
     CSV → :class:`CsvValueSampler`; any other type returns ``None`` (the caller
     should fall back to name-only inference). Connector / import errors are
     allowed to propagate so callers can decide whether to log-and-continue.
     """
-    from .connectors.base import (
-        expand_env_vars,
-        is_mysql,
-        is_postgresql,
-        is_sqlserver,
-        normalize_source_type,
-    )
+    from .connectors.base import expand_env_vars, normalize_source_type
 
+    key = normalize_source_type(source_type)
     params = source_params or {}
     # Resolve $VAR credential references the same way create_source_connector does.
     connection_string = expand_env_vars(connection_string)
@@ -2707,26 +2727,26 @@ def create_value_sampler(
         )
         if v is not None
     }
-    if is_postgresql(source_type):
+    if key == "postgresql":
         return PostgresValueSampler(
             connection_string, schema_name=pg_schema, limit=limit, **governance
         )
-    if is_mysql(source_type):
+    if key == "mysql":
         return MySQLValueSampler(connection_string, schema_name=pg_schema, limit=limit)
-    if is_sqlserver(source_type):
+    if key == "sqlserver":
         return SQLServerValueSampler(connection_string, schema_name=pg_schema, limit=limit)
-    if normalize_source_type(source_type) == "duckdb":
+    if key == "duckdb":
         return DuckDbValueSampler(connection_string, schema_name=pg_schema, limit=limit)
-    if normalize_source_type(source_type) == "sqlite":
+    if key == "sqlite":
         return SqliteValueSampler(connection_string, limit=limit)
-    if normalize_source_type(source_type) == "databricks":
+    if key == "databricks":
         return DatabricksValueSampler(connection_string, schema_name=pg_schema, limit=limit)
-    if normalize_source_type(source_type) == "snowflake":
+    if key == "snowflake":
         # Governed by default (query budget + statement timeout); see the class.
         return SnowflakeValueSampler(
             connection_string, schema_name=pg_schema, limit=limit, **governance
         )
-    if normalize_source_type(source_type) == "csv":
+    if key == "csv":
         return CsvValueSampler(
             connection_string,
             delimiter=params.get("delimiter", ","),

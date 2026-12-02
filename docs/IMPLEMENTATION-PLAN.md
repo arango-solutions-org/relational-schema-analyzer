@@ -53,7 +53,7 @@ Lift from `r2g` with minimal edits. **Extraction inventory** (source → destina
 | `src/r2g/fk_inference.py` | `fk_inference.py` | name + value-overlap heuristics |
 | `src/r2g/schema_diff.py` | `schema_diff.py` | reused for fingerprint/drift |
 | `src/r2g/topo_sort.py` | `topo_sort.py` | |
-| `src/r2g/config.py::pg_type_to_json_type`, `DEFAULT_TYPE_MAP`, `_is_likely_join_table` | `typemap.py` + `heuristics.py` | the type map + join-table heuristic only |
+| `src/r2g/config.py::pg_type_to_json_type`, `DEFAULT_TYPE_MAP`, `_is_likely_join_table` | `typemap.py` | the type map only (the join-table heuristic was ported as `heuristics.py`, never used, and removed in #60) |
 | relevant `tests/` (`test_*_connector.py`, `test_fk_inference.py`, `test_schema_diff.py`, CSV) | `tests/` | port as-is |
 
 **Stays in r2g** (not extracted): `config.py` (MappingConfig generation), `config_migrate.py`,
@@ -65,7 +65,7 @@ Progress (extraction landed in this pass):
 - [x] `connectors/` (`base` + `create_connector` factory, `session`, `postgres`, `mysql`,
       `mssql`, `snowflake`, `csv_source`). Kafka **dropped** for v0 (decision §9.3).
 - [x] `typemap.py` (`DEFAULT_TYPE_MAP` + `pg_type_to_json_type`), `heuristics.py`
-      (`is_likely_join_table`), `naming.py` (dependency-free subset), `dump_reader.py`
+      (`is_likely_join_table`; unused, removed in #60), `naming.py` (dependency-free subset), `dump_reader.py`
 - [x] `schema_diff.py`, `topo_sort.py`
 - [x] `fk_inference.py` — decoupled from the Arango `EdgeDefinition`: the
       `to_edge_definition()` helper is replaced by relational-native
@@ -726,13 +726,149 @@ projection — the whole core (Phases 0–5) landed together in the first releas
     opened (#44); embedded engines hash the library version into the schema fingerprint
     (#45).
 
+- **v0.13.0** — **fixes and cleanup from the first `/code-quality` audit, and two contract
+  decisions.** A minor version because output changes for some callers; each change is
+  listed below.
+  - *Output changes.*
+    - **Empty samples.** A reference column whose sampled values are all NULL is "not
+      evaluated" on Postgres, DuckDB and SQLite, as it already was elsewhere. It used to
+      score 0.0, the hard veto, and delete a correct foreign key (#52, PR #61).
+    - **JSON-LD.** It now carries the join tables' parent columns and the relationships'
+      `schemaName`. Turtle and JSON-LD are rendered from one model, so a fact can no
+      longer be in one and missing from the other (#53, PR #64).
+    - **Self-references.** A primary key that references its own table is no longer
+      reported as inheritance (`Acct subClassOf Acct`) (#54, PR #65).
+    - **One stamping rule.** The CLI and `run_tool` share `pipeline.load_physical`. A
+      snapshot that already carries a stamp keeps it unless a prior run is given; the CLI
+      used to re-stamp it with the time the file was re-read (#60, PR #72).
+    - **A sampler turns sampling on.** `InferenceOptions.sample_overlap` defaults to
+      `None`, meaning "sample when a sampler is passed". Before, a sampler passed on its
+      own was ignored. An explicit `False` still turns it off, and every known caller sets
+      the flag, so they are unaffected (#60, PR #72).
+  - *Fixes with no output change for ordinary schemas.*
+    - **MCP stdout.** The stdio MCP server keeps log lines off stdout, which is its
+      protocol channel (PR #51).
+    - **Postgres key order.** Composite primary keys are read in declared column order
+      (#55, PR #66).
+    - **Quotes in names.** A `"` inside a table or column name no longer breaks Postgres
+      and Snowflake bulk reads or Snowflake's key statements (#55, PR #66).
+    - **Discriminator and specialization probes.** They quote and cap rows per dialect:
+      backticks for MySQL and Databricks, brackets and `TOP` for SQL Server. Before,
+      every probe failed on MySQL, and SQL Server fell back to reading a whole column
+      (#56, PR #67).
+    - **Specialization counter.** It reads a bounded parent sample, as documented
+      (#56, PR #67).
+    - **MySQL and SQL Server samplers.** They skip the second query on an empty sample,
+      and keep the strict score when the normalized query fails (#59, PR #69).
+  - *Cleanup, verified output-identical.*
+    - **Connectors.** One table builder and key marker are shared by every connector
+      (#58, PR #68).
+    - **Samplers.** Connection plumbing is shared, and MySQL and Databricks share one set
+      of SQL (#59, PR #69).
+    - **Dead code removed:** `heuristics.py`, `DumpReader.read_chunks`,
+      `postgres.preview_table_rows`. r2g keeps its own copies.
+    - **Written once:** `quoting.py` holds the three identifier-quoting rules, and key
+      profiling's two passes share one loop (#60, PR #70).
+    - **Log events renamed:** `mysql_sampler_*`, `sqlserver_sampler_*`, and
+      `csv_sampler_read_failed`.
+  - *Cross-repo.* arango-schema-analyzer needs the new `sample_overlap` default ported
+    (arango-schema-analyzer#75). Overlay in the tool contract waits on its agreement (#71).
+
+- **v0.14.0** — **a key overlay through the tool contract.** A minor version because the
+  contract gains a field. Requests without it behave exactly as in 0.13.0.
+  - *`analysisOptions.keyOverlay`* (#71, PR #75). Tool-contract callers can now declare
+    primary, foreign and unique keys for a source whose catalog has none (BigQuery, Glue,
+    Hive), as CLI users could with `--overlay`. `run_tool` applies it through the shared
+    pipeline, the same way to a live source and to `input.physical`. A bad overlay fails
+    the request with `INVALID_REQUEST`, naming the mistake. The MCP `snapshot`, `analyze`,
+    `owl` and `r2rml` tools take it as `key_overlay`.
+  - *Contract.* `request.schema.json` gains `KeyOverlay`, admitting exactly the keys
+    `overlay.py` accepts, with a test that fails if the two drift. It sits in
+    `analysisOptions` beside where arango-schema-analyzer keeps `declaredReferences`, under
+    a different name, because ASA verifies those against the database and an overlay key
+    is asserted, not verified. RSA's request schema is its own copy and already declared
+    relational-only fields (`source`, `input.physical`), so no change on the ASA side was
+    needed. The contract README lists the three.
+  - *CI.* GitHub Actions moved to their Node 24 major versions (#73, PR #74).
+
+- **v0.15.0** — **empty columns are "not measured", and JSON-LD names Turtle's
+  resources.** A minor version because output changes for both, as below.
+  - *Denormalization probes on an empty sample* (#62, PR #76). `distinct_ratio`,
+    `group_single_valued` and `delimiter_rate` on a column with no non-null value now
+    return `None` ("not measured") on every engine. Postgres, DuckDB, SQLite, MySQL,
+    Databricks and Snowflake returned 0.0, and r2g's cross-source key check
+    (`xsk.py`) read that 0.0 as "hub column is NOT unique" and lowered the key's score;
+    SQL Server and CSV already returned `None`. A genuine zero is still 0.0. No r2g
+    change is needed: it already treats `None` as "not measured". Also,
+    `delimiter_rate` casts to text on Postgres, DuckDB and SQLite, where a non-text
+    column made the query fail (r2g only probes text columns).
+  - *JSON-LD ids are full IRIs* (#63, PR #77). `export_owl_jsonld` wrote `@id` as a bare
+    local name, a relative IRI that a JSON-LD processor resolves against the
+    document's location, so the JSON-LD and Turtle exports named different resources.
+    Every JSON-LD `@id` now carries the base IRI; nothing else in the JSON-LD changes,
+    and Turtle and R2RML are byte-identical. arango-schema-analyzer has the same fix
+    (its PR #79). Open PR #49 (OWL import) needs one test updated when it rebases.
+
+- **v0.16.2** — **Ossie files read as current tools write them, and camelCase names
+  matched.** A patch release: every change adds a finding or fixes one, and no output
+  changes shape. Some scores change (below).
+  - *Ossie reader* (#96, PR #97). Reads the current layout (one model at the top level)
+    as well as the older `semantic_model:` list; a file with no datasets is an error, not
+    an empty schema. Tables take their physical name from `source` and columns from their
+    field's expression, keeping the model's business names in `extra['osiName']`; keys and
+    relationships are translated; `datatype` maps to a type. On NVIDIA Auto Ontology's
+    Ossie exports of the 11 BIRD databases: 0 of 11 files imported before; now all 11,
+    with 72 of 72 tables and 754 of 792 columns under their physical names. The other 38
+    columns have names that need quoting and NVIDIA writes them unquoted; they are kept
+    and marked `extra['osiComputed']`, not guessed.
+  - *camelCase table prefixes* (#83, PR #89): `tblOrders.customer_id` finds `tblCustomer`,
+    and `oldRental`/`newRental` copies are kept apart.
+  - *PascalCase names* (#88, PR #90; #91, PR #92): exact-name matching finds
+    `CustomerAccount`, and `CustomerAccountID` finds `customer_account`. Existing
+    PascalCase-ID suggestions score higher.
+  - *camelCase key names* (#93, PR #94): `ProductSku` matches a `product_sku` key.
+  - Tests pin the copy rule's shared-table and role-prefix conditions (#85, PR #87).
+  Verified: pytest 1538 passed, 70 skipped; ruff clean; mypy clean.
+
+- **v0.16.1** — **keys behind a table-name prefix, copies kept apart, and SQLite rows
+  readable.** A patch release: every change adds a finding or fixes one, and nothing a
+  caller already relied on changes shape.
+  - *Prefixed targets* (#79, PR #82). `fact_sales.customer_id` now finds `dim_customer`
+    and `old_rooms.hotel_id` finds `old_hotels`, from a fixed list of prefixes, with a 0.1
+    confidence penalty so an exact name wins a tie. Corpus recall with prefixed tables:
+    0 of 63 to 57 of 63; the unprefixed corpus does not move. Brought forward from 0.17.0.
+  - *Copies kept apart* (#81, PR #84). The multi-column and key-name passes no longer link
+    a table to its twin in another copy: on a two-copy Pagila, wrong links drop from 144 to
+    8, with correct links and every single-copy score unchanged.
+  - *SQLite can be bulk-read* (PR #86). `SqliteConnector.open_session()` returns a
+    read-only session holding one snapshot (`count_rows`, `stream_rows`,
+    `dump_table_to_csv`). Callers that sample rows through a session, such as AOE's
+    grounded naming, got nothing from SQLite before (arango-ontoextract#68).
+  Verified: pytest 1485 passed, 70 skipped; ruff clean; mypy clean.
+
+- **v0.16.0** — **no connection error can print a credential.** A minor version because
+  connection error messages change shape: they now name the driver's error type.
+  - *Credentials masked everywhere* (#57, PR #78). Only Snowflake used to mask. The other
+    connectors put the driver's error text in their message and chained the driver's
+    exception, which any traceback prints raw. Whether that leaked a password depended
+    on the driver. The new dependency-free `redact.py` collects the credentials in a
+    connection string or parameter dict (raw, decoded and percent-encoded), masks them as
+    `***`, and builds the error to raise `from None`:
+    `"Failed to connect to MySQL: OperationalError: <masked driver text>"`. Every
+    connector's connect path uses it (Postgres, MySQL, SQL Server, Databricks, Snowflake,
+    and DuckDB for a MotherDuck token), as do the bulk-read sessions and the samplers'
+    log lines. Snowflake's old helper missed a percent-encoded password; it is replaced.
+    r2g's own connector copies have the same gap: r2g-arango#118.
+
 Planned next:
 
 - **mcp 2.0 port** — the `[mcp]` extra is pinned `<2` because mcp 2.0 removed the bundled
   `mcp.server.fastmcp` in favour of a new `MCPServer` API (FastMCP moved to its own package).
   `mcp_server.py` targets the 1.x FastMCP API. Porting it is a contained piece of work; until
   then the pin is what keeps the extra installable.
-- **v0.13.0 (target; was v0.12.0 until the SQLite release took that one, v0.10.0 and v0.11.0
+- **v0.17.0 (target; was v0.16.0 until the credential-masking release took that one, v0.15.0
+  until the probe and JSON-LD release took that one, v0.14.0
+  until the key-overlay release took that one, v0.13.0 until the audit-fix release took that one, v0.12.0 until the SQLite release took that one, v0.10.0 and v0.11.0
   until the singularizer releases took those numbers, v0.9.0 until key discovery took that one, and v0.8.0 before bitemporal stamping
   took that one)** — the
   **BigQuery** connector with its cost governor (see
@@ -761,3 +897,36 @@ Planned next:
     In RSA it should be **reported with its agreement ratio, not deleted**: describing the
     schema is the job, and dropping an edge is a consumer's decision. Belongs with the
     denormalization work, not before it.
+- **Deferred findings from NVIDIA Auto Ontology 1.3.0** (December 2026). Its FK inference
+  starts from meaning (vector search plus an LLM pick) and then checks the pick against the
+  data; ours starts from names and checks with value overlap. In priority order, the foreign
+  keys it finds and we miss:
+  1. [#46](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/46) —
+     **open.** Self-references (`reports_to`, `parent_id`). Their safeguard is on the issue:
+     accept one only when the name says so, never on value overlap alone.
+  2. [#79](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/79) —
+     **merged in [#82](https://github.com/arango-solutions-org/relational-schema-analyzer/pull/82),
+     released in 0.16.1.** Targets whose table name has
+     a prefix (`dim_customer`, `OLD_HOTELS`). On the corpus with prefixed tables and `id`
+     keys it takes recall from 0 of 63 to 57 of 63; the unprefixed corpus does not move.
+     Ported to arango-schema-analyzer in
+     [arango-schema-analyzer#83](https://github.com/arango-solutions-org/arango-schema-analyzer/pull/83),
+     which also reads camelCase prefixes (`dimCustomer`); RSA's
+     [#83](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/83) adopted that rule,
+     released in 0.16.2.
+     - [#81](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/81) —
+       **merged in [#84](https://github.com/arango-solutions-org/relational-schema-analyzer/pull/84),
+       released in 0.16.1.**
+       Found by measuring #79: the multi-column and key-name passes linked a table to its
+       twin in another copy. On a two-copy Pagila, wrong links drop from 144 to 8; correct
+       links and every single-copy score are unchanged. The arango-schema-analyzer port is
+       [arango-schema-analyzer#84](https://github.com/arango-solutions-org/arango-schema-analyzer/issues/84),
+       to start once this merges.
+  3. [#80](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/80) —
+     **open.** Keys named for their role (`created_by`, `owner`). Needs a search that starts
+     from values. The largest of the three and the one most likely to match by coincidence,
+     so it needs a corpus measurement before it ships.
+
+  Not adopted: their 95%-distinct-in-1,000-rows test for "unique" (ours confirms exactly),
+  their check of only the lowest 20 values on each side (ours checks up to 10,000 child values
+  against the whole parent), and an LLM choice (it would make the output vary between runs).

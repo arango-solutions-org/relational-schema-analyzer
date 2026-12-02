@@ -57,7 +57,10 @@ from ..bitemporal import CATALOG
 from ..bitemporal import to_iso as _iso
 from ..check_enum import enrich_check_constraint, parse_mysql_enum_type
 from ..log import get_logger
-from ..types import CheckConstraint, Column, ForeignKey, Schema, SourceProvenance, Table
+from ..quoting import quote_backtick
+from ..redact import connection_error, secrets_in
+from ..types import CheckConstraint, Column, Schema, SourceProvenance, Table
+from .base import group_foreign_keys, mark_one_to_one, unique_columns
 
 logger = get_logger(__name__)
 
@@ -89,9 +92,7 @@ def _load_pymysql() -> Any:
     return pymysql
 
 
-def _quote_ident(name: str) -> str:
-    """Backtick-quote a MySQL identifier, escaping embedded backticks."""
-    return "`" + name.replace("`", "``") + "`"
+_quote_ident = quote_backtick  # ```name```, doubling a backtick
 
 
 def _parse_mysql_url(url: str) -> dict[str, Any]:
@@ -165,7 +166,9 @@ class MySQLConnector:
                 **self._connect_params,
             )
         except Exception as err:
-            raise RuntimeError(f"Failed to connect to MySQL: {err}") from err
+            raise connection_error(
+                "Failed to connect to MySQL", err, secrets_in(self._connect_params, self.connection_string)
+            ) from None
 
     def open_session(self) -> "MySQLSession":
         """Open a consistent-snapshot read session for streaming / dumps."""
@@ -326,9 +329,7 @@ class MySQLConnector:
             # A view reports its source column's ENUM type too, but declares no constraint.
             checks.extend(_enum_column_checks(columns_data, checks))
 
-        single_unique = {u[0] for u in unique_sets if len(u) == 1}
-        if len(pks) == 1:
-            single_unique.add(pks[0])
+        single_unique = unique_columns(pks, unique_sets)
 
         columns = [
             Column(
@@ -344,28 +345,14 @@ class MySQLConnector:
             for c in columns_data
         ]
 
-        grouped: OrderedDict[str, dict[str, Any]] = OrderedDict()
-        for fk in fk_rows:
-            cname = fk["CONSTRAINT_NAME"]
-            bucket = grouped.setdefault(
-                cname,
-                {
-                    "columns": [],
-                    "foreign_table": fk["REFERENCED_TABLE_NAME"],
-                    "foreign_columns": [],
-                    "constraint_name": cname,
-                },
-            )
-            bucket["columns"].append(fk["COLUMN_NAME"])
-            bucket["foreign_columns"].append(fk["REFERENCED_COLUMN_NAME"])
-
-        fks = [ForeignKey(**v) for v in grouped.values()]
-
-        unique_col_sets = [set(u) for u in unique_sets]
-        if pks:
-            unique_col_sets.append(set(pks))
-        for fk in fks:
-            fk.is_unique = set(fk.columns) in unique_col_sets
+        fks = group_foreign_keys(
+            fk_rows,
+            constraint="CONSTRAINT_NAME",
+            column="COLUMN_NAME",
+            ref_table="REFERENCED_TABLE_NAME",
+            ref_column="REFERENCED_COLUMN_NAME",
+        )
+        mark_one_to_one(fks, pks, unique_sets)
 
         return Table(
             name=table_name,
@@ -520,7 +507,9 @@ class MySQLSession:
             try:
                 self._conn = pymysql.connect(**params)
             except Exception as err:
-                raise RuntimeError(f"Failed to connect to MySQL: {err}") from err
+                raise connection_error(
+                    "Failed to connect to MySQL", err, secrets_in(self._connect_params, self.connection_string)
+                ) from None
             with self._conn.cursor() as cur:
                 cur.execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
                 cur.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT")

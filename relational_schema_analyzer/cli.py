@@ -23,7 +23,7 @@ from typing import Any
 
 from . import __version__
 from .analyzer import RelationalSchemaAnalyzer
-from .connectors import create_connector
+from .connectors import SUPPORTED_SOURCE_TYPES
 from .r2rml_export import (
     DEFAULT_R2RML_DATA_IRI,
     DEFAULT_R2RML_MAPPING_IRI,
@@ -35,14 +35,20 @@ from .owl_export import (
     export_owl_jsonld,
     export_owl_turtle,
 )
-from .bitemporal import PriorRun, stamp_bitemporal
-from .overlay import OverlayError, apply_key_overlay, load_key_overlay
+from .bitemporal import PriorRun
+from .log import keep_logs_off_stdout
+from .overlay import OverlayError, load_key_overlay
+from .pipeline import load_physical
 from .types import PhysicalSchema
 
 
 def _add_source_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--source", help="Source type: postgresql | mysql | sqlserver | snowflake | csv")
-    p.add_argument("--url", help="Connection string / DSN (or CSV directory path)")
+    p.add_argument("--source", help="Source type: " + " | ".join(SUPPORTED_SOURCE_TYPES))
+    p.add_argument(
+        "--url",
+        help="Connection string / DSN, or a path for file sources "
+        "(CSV directory, DuckDB / SQLite database, dbt manifest, OSI file)",
+    )
     p.add_argument(
         "--schema",
         default="public",
@@ -85,20 +91,32 @@ def _add_output_args(p: argparse.ArgumentParser) -> None:
 
 
 def _load_physical(args: argparse.Namespace) -> PhysicalSchema:
-    physical = _introspect(args)
-    # Applied last, and identically for live and captured schemas: an overlay describes the
-    # *schema*, not how it was obtained, so `snapshot --overlay` and
-    # `analyze --from-snapshot --overlay` must agree.
+    """Check the arguments, then run the pipeline ``run_tool`` runs too (``pipeline.py``)."""
+    if not args.from_snapshot and not (args.source and args.url):
+        raise SystemExit(
+            "error: provide either --from-snapshot FILE or both --source and --url"
+        )
+    overlay = None
     if getattr(args, "overlay", None):
         try:
-            physical = apply_key_overlay(physical, load_key_overlay(args.overlay))
+            overlay = load_key_overlay(args.overlay)
         except OverlayError as err:
             raise SystemExit(f"error: {err}") from err
-    # Bitemporal stamping runs last and unconditionally: RSA is the only component that can
-    # observe valid time (DESIGN-ADDENDUM-bitemporal), so an unstamped emission throws away
-    # information nothing downstream can recover. It runs after the overlay because an
-    # overlay changes the structure, and therefore the fingerprint the §2.3 rule compares.
-    return stamp_bitemporal(physical, prior=_load_prior_run(args))
+    prior = _load_prior_run(args)
+    try:
+        return load_physical(
+            captured=(
+                PhysicalSchema.load_from_file(args.from_snapshot) if args.from_snapshot else None
+            ),
+            source_type=args.source,
+            url=args.url,
+            schema_name=args.schema,
+            source_params={"delimiter": args.delimiter, "has_header": not args.no_header},
+            overlay=overlay,
+            prior=prior,
+        )
+    except OverlayError as err:
+        raise SystemExit(f"error: {err}") from err
 
 
 def _load_prior_run(args: argparse.Namespace) -> "PriorRun | None":
@@ -124,20 +142,6 @@ def _load_prior_run(args: argparse.Namespace) -> "PriorRun | None":
             "pass a previous bundle or its metadata block"
         )
     return prior
-
-
-def _introspect(args: argparse.Namespace) -> PhysicalSchema:
-    if args.from_snapshot:
-        return PhysicalSchema.load_from_file(args.from_snapshot)
-    if not args.source or not args.url:
-        raise SystemExit(
-            "error: provide either --from-snapshot FILE or both --source and --url"
-        )
-    source_params = {"delimiter": args.delimiter, "has_header": not args.no_header}
-    connector = create_connector(
-        args.source, args.url, schema_name=args.schema, source_params=source_params
-    )
-    return connector.get_schema()
 
 
 def _emit(payload: str, out: str | None) -> None:
@@ -251,42 +255,8 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _keep_logs_off_stdout() -> None:
-    """Send this process's log output to stderr, so stdout carries only the bundle.
-
-    A library must not configure logging — but this is the CLI, and here RSA *is*
-    the application, so it both may and must.
-
-    The bug this closes (reported by r2g): ``log.py`` defers to ``structlog`` when it
-    is installed, and an **unconfigured** structlog writes through ``PrintLogger`` to
-    **stdout**, at debug level. So a single ``logger.debug`` during a run lands in the
-    middle of the JSON::
-
-        $ relational-schema-analyzer analyze --source csv --url ./d --prior-run prev.json
-        2026-10-26 12:03:51 [debug    ] bitemporal_fingerprint_unchanged carried_from=...
-        {"conceptualSchema": ...
-
-    and the caller's ``json.load`` fails. It needed ``--prior-run`` only because that
-    is the one flag whose path logs at debug.
-
-    Invisible without structlog, which is why it survived: RSA never installs it — it
-    is in no extra — so CI always took the stdlib fallback, and that writes to
-    **stderr** at WARNING, where both the stream and the level hide it.
-
-    An application that has already configured structlog keeps its own configuration;
-    this only claims the default.
-    """
-    try:
-        import structlog
-    except ImportError:  # the stdlib fallback already writes to stderr
-        return
-    if structlog.is_configured():
-        return  # the embedding application owns its logging; leave it alone
-    structlog.configure(logger_factory=structlog.PrintLoggerFactory(file=sys.stderr))
-
-
 def main(argv: list[str] | None = None) -> int:
-    _keep_logs_off_stdout()
+    keep_logs_off_stdout()
     parser = build_parser()
     args = parser.parse_args(argv)
     return args.func(args)

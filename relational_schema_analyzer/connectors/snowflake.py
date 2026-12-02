@@ -62,7 +62,9 @@ from urllib.parse import parse_qs, unquote, urlparse
 from ..bitemporal import CATALOG
 from ..bitemporal import to_iso as _iso
 from ..log import get_logger
+from ..redact import connection_error, secrets_in
 from ..types import Column, ForeignKey, Schema, SourceProvenance, Table
+from .base import mark_one_to_one, quote_identifier, unique_columns
 
 logger = get_logger(__name__)
 
@@ -130,8 +132,8 @@ class SnowflakeConnector:
         try:
             conn = snowflake.connect(**connect_kwargs)
         except Exception as err:
-            raise RuntimeError(
-                f"Failed to connect to Snowflake: {_safe_connection_error(err, connect_kwargs)}"
+            raise connection_error(
+                "Failed to connect to Snowflake", err, secrets_in(connect_kwargs, self.connection_string)
             ) from None
 
         try:
@@ -241,21 +243,12 @@ class SnowflakeConnector:
         uniques = self._fetch_unique_constraints(conn, table_name)
 
         pk_set = set(pks)
-        # A column is unique if it's a single-column PK or a single-column UNIQUE key.
-        single_unique_cols = {u[0] for u in uniques if len(u) == 1}
-        if len(pks) == 1:
-            single_unique_cols.add(pks[0])
+        single_unique_cols = unique_columns(pks, uniques)
         for col in columns:
             col.is_primary_key = col.name in pk_set
             col.is_unique = col.name in single_unique_cols
 
-        # FK cardinality hint: the FK is 1:1 when its columns form a unique key
-        # (or the whole PK) on this table.
-        unique_sets = [set(u) for u in uniques]
-        if pks:
-            unique_sets.append(set(pks))
-        for fk in fks:
-            fk.is_unique = set(fk.columns) in unique_sets
+        mark_one_to_one(fks, pks, uniques)
 
         return Table(
             name=table_name,
@@ -299,6 +292,10 @@ class SnowflakeConnector:
             )
         return columns
 
+    def _qualified_name(self, table_name: str) -> str:
+        """``"DB"."SCHEMA"."TABLE"`` for a ``SHOW … IN TABLE`` statement."""
+        return ".".join(quote_identifier(n) for n in (self._database, self.schema_name, table_name))
+
     def _fetch_unique_constraints(self, conn: Any, table_name: str) -> list[list[str]]:
         """Return unique-key column sets via ``SHOW UNIQUE KEYS`` (best-effort).
 
@@ -308,7 +305,7 @@ class SnowflakeConnector:
         cur = conn.cursor()
         try:
             cur.execute(
-                f'SHOW UNIQUE KEYS IN TABLE "{self._database}"."{self.schema_name}"."{table_name}"'
+                f"SHOW UNIQUE KEYS IN TABLE {self._qualified_name(table_name)}"
             )
             rows = cur.fetchall()
             columns = [d[0] for d in (cur.description or [])]
@@ -341,7 +338,7 @@ class SnowflakeConnector:
         cur = conn.cursor()
         try:
             cur.execute(
-                f'SHOW PRIMARY KEYS IN TABLE "{self._database}"."{self.schema_name}"."{table_name}"'
+                f"SHOW PRIMARY KEYS IN TABLE {self._qualified_name(table_name)}"
             )
             rows = cur.fetchall()
             columns = [d[0] for d in (cur.description or [])]
@@ -373,7 +370,7 @@ class SnowflakeConnector:
         cur = conn.cursor()
         try:
             cur.execute(
-                f'SHOW IMPORTED KEYS IN TABLE "{self._database}"."{self.schema_name}"."{table_name}"'
+                f"SHOW IMPORTED KEYS IN TABLE {self._qualified_name(table_name)}"
             )
             rows = cur.fetchall()
             columns = [d[0] for d in (cur.description or [])]
@@ -441,23 +438,6 @@ def _safe_int(v: Any) -> int:
         return int(v)
     except (TypeError, ValueError):
         return 0
-
-
-_SENSITIVE_CONNECT_FIELDS = ("password", "private_key_file", "private_key_file_pwd")
-
-
-def _safe_connection_error(err: Exception, connect_params: dict[str, Any]) -> str:
-    """The driver's error with any password, key path or key passphrase masked.
-
-    Snowflake driver errors can echo connection parameters; a key-file path in a
-    log or an API response discloses where the credential lives.
-    """
-    message = str(err)
-    for field in _SENSITIVE_CONNECT_FIELDS:
-        value = connect_params.get(field)
-        if value:
-            message = message.replace(str(value), "***")
-    return message
 
 
 def _parse_snowflake_url(url: str) -> dict[str, Any]:
@@ -584,8 +564,9 @@ class SnowflakeSession:
             try:
                 self._conn = snowflake.connect(**self._connect_params)
             except Exception as err:
-                safe = _safe_connection_error(err, self._connect_params)
-                raise RuntimeError(f"Failed to connect to Snowflake: {safe}") from None
+                raise connection_error(
+                    "Failed to connect to Snowflake", err, secrets_in(self._connect_params, self.connection_string)
+                ) from None
             try:
                 cur = self._conn.cursor()
                 try:
@@ -628,7 +609,7 @@ class SnowflakeSession:
         self.close()
 
     def _qualified(self, table: str) -> str:
-        return f'"{self._database}"."{self.schema_name}"."{table}"'
+        return ".".join(quote_identifier(n) for n in (self._database, self.schema_name, table))
 
     def count_rows(
         self,
@@ -643,7 +624,7 @@ class SnowflakeSession:
         try:
             if since_column and since_value is not None:
                 cur.execute(
-                    f'SELECT COUNT(*) FROM {q} WHERE "{since_column}" >= %s',  # noqa: S608
+                    f"SELECT COUNT(*) FROM {q} WHERE {quote_identifier(since_column)} >= %s",  # noqa: S608
                     (since_value,),
                 )
             else:
@@ -674,7 +655,7 @@ class SnowflakeSession:
         try:
             if since_column and since_value is not None:
                 cur.execute(
-                    f'SELECT * FROM {q} WHERE "{since_column}" >= %s',  # noqa: S608
+                    f"SELECT * FROM {q} WHERE {quote_identifier(since_column)} >= %s",  # noqa: S608
                     (since_value,),
                 )
             else:

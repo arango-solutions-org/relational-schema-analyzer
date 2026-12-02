@@ -22,6 +22,9 @@ Request shape (relational variant of the shared tool contract):
         "previousAnalysis": { ... }     # optional: a previous run's bundle, enabling
                                         # bitemporal fingerprint-continuity (see below)
       },
+      "analysisOptions": {
+        "keyOverlay": { ... }           # optional: human-declared keys (see below)
+      },
       "owl": { "format": "turtle"|"jsonld", "iriBase": "...", "physIriBase": "..." },
       "r2rml": { "iriBase": "...", "dataIriBase": "...", "mappingIriBase": "..." }
     }
@@ -43,6 +46,15 @@ declared in the shared request contract (and ``input`` is ``additionalProperties
 so a minted ``priorRun`` would have been rejected outright by any validating consumer).
 Reusing it keeps RSA and ``arango-schema-analyzer`` converged on a field that predates both.
 
+``analysisOptions.keyOverlay`` is the contract-level equivalent of the CLI's ``--overlay``:
+an overlay document (the format in :mod:`.overlay`) supplying primary, foreign and unique
+keys for a source whose catalog declares none. It is applied the same way to a live source
+and to ``input.physical``. A bad overlay (an unknown table or column, an unknown key) fails
+the request with ``INVALID_REQUEST``, never silently does nothing. It sits in
+``analysisOptions`` because that is where arango-schema-analyzer's contract carries its own
+curator declarations (``declaredReferences``); a different name, because ASA verifies those
+against the database while an overlay is asserted, not verified (#71).
+
 Response envelope (aligned with the shared response contract):
 
     { "contractVersion": "1", "requestId": ..., "operation": ..., "ok": bool,
@@ -54,9 +66,9 @@ from __future__ import annotations
 from typing import Any
 
 from .analyzer import RelationalSchemaAnalyzer
-from .bitemporal import PriorRun, stamp_bitemporal
-from .connectors import create_connector
+from .bitemporal import PriorRun
 from .owl_export import export_owl_jsonld, export_owl_turtle
+from .pipeline import load_physical
 from .r2rml_export import export_r2rml_turtle
 from .types import PhysicalSchema
 
@@ -86,32 +98,30 @@ def _error(request: Any, code: str, message: str) -> dict[str, Any]:
 def _load_physical(request: dict[str, Any]) -> PhysicalSchema:
     """Introspect a live source, or load a previously captured PhysicalSchema.
 
-    Bitemporal stamping is applied to either path, so a contract caller records valid time
-    exactly as the CLI does. It runs last because ``input.priorRun`` gates the result.
+    Runs the pipeline the CLI runs too (``pipeline.py``), so a contract caller gets the
+    same bitemporal stamp as a CLI caller. ``input.previousAnalysis`` gates it.
     """
     given = request.get("input") or {}
     previous = given.get("previousAnalysis") if isinstance(given, dict) else None
     prior = PriorRun.from_metadata(previous) if isinstance(previous, dict) else None
+    options = request.get("analysisOptions")
+    overlay = options.get("keyOverlay") if isinstance(options, dict) else None
 
     if isinstance(given, dict) and given.get("physical") is not None:
         captured = PhysicalSchema.model_validate(given["physical"])
-        # A captured schema may already carry a stamp from the run that produced it.
-        # Re-stamping would overwrite that observation time with this one, dating the
-        # schema to when it was re-read rather than when the source was seen.
-        if captured.transaction_time and prior is None:
-            return captured
-        return stamp_bitemporal(captured, prior=prior)
+        return load_physical(captured=captured, overlay=overlay, prior=prior)
 
     source = request.get("source")
     if not isinstance(source, dict) or not source.get("type") or not source.get("url"):
         raise ValueError("request needs 'input.physical' or 'source' with 'type' and 'url'")
-    connector = create_connector(
-        source["type"],
-        source["url"],
+    return load_physical(
+        source_type=source["type"],
+        url=source["url"],
         schema_name=source.get("schema", "public"),
         source_params=source.get("params"),
+        overlay=overlay,
+        prior=prior,
     )
-    return stamp_bitemporal(connector.get_schema(), prior=prior)
 
 
 def run_tool(request: dict[str, Any]) -> dict[str, Any]:

@@ -55,13 +55,16 @@ import csv
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Iterator, Optional
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import unquote, urlparse
 
 from ..bitemporal import CATALOG
 from ..bitemporal import to_iso as _iso
 from ..check_enum import enrich_check_constraint
 from ..log import get_logger
-from ..types import CheckConstraint, Column, ForeignKey, Schema, SourceProvenance, Table
+from ..quoting import quote_bracket
+from ..redact import connection_error, secrets_in
+from ..types import CheckConstraint, Column, Schema, SourceProvenance, Table
+from .base import group_foreign_keys, mark_one_to_one, unique_columns
 
 logger = get_logger(__name__)
 
@@ -85,9 +88,7 @@ def _load_pymssql() -> Any:
     return pymssql
 
 
-def _quote_ident(name: str) -> str:
-    """Bracket-quote a SQL Server identifier, escaping embedded ``]``."""
-    return "[" + name.replace("]", "]]") + "]"
+_quote_ident = quote_bracket  # ``[name]``, doubling ``]``
 
 
 def _parse_mssql_url(url: str) -> dict[str, Any]:
@@ -125,9 +126,6 @@ def _parse_mssql_url(url: str) -> dict[str, Any]:
             "mssql://user:pass@host/<database>"
         )
 
-    # Reserved for future tuning knobs (e.g. tds_version); parsed but unused.
-    parse_qs(parsed.query, keep_blank_values=True)
-
     return {
         "server": host,
         "user": user,
@@ -151,7 +149,9 @@ class SQLServerConnector:
         try:
             return pymssql.connect(**self._connect_params)
         except Exception as err:
-            raise RuntimeError(f"Failed to connect to SQL Server: {err}") from err
+            raise connection_error(
+                "Failed to connect to SQL Server", err, secrets_in(self._connect_params, self.connection_string)
+            ) from None
 
     def open_session(self) -> "SQLServerSession":
         """Open a bulk-read session for streaming / dumps."""
@@ -333,9 +333,7 @@ class SQLServerConnector:
         finally:
             cur.close()
 
-        single_unique = {u[0] for u in unique_sets if len(u) == 1}
-        if len(pks) == 1:
-            single_unique.add(pks[0])
+        single_unique = unique_columns(pks, unique_sets)
 
         columns = []
         for c in columns_data:
@@ -355,28 +353,14 @@ class SQLServerConnector:
                 )
             )
 
-        grouped: OrderedDict[str, dict[str, Any]] = OrderedDict()
-        for fk in fk_rows:
-            cname = fk["constraint_name"]
-            bucket = grouped.setdefault(
-                cname,
-                {
-                    "columns": [],
-                    "foreign_table": fk["foreign_table_name"],
-                    "foreign_columns": [],
-                    "constraint_name": cname,
-                },
-            )
-            bucket["columns"].append(fk["column_name"])
-            bucket["foreign_columns"].append(fk["foreign_column_name"])
-
-        fks = [ForeignKey(**v) for v in grouped.values()]
-
-        unique_col_sets = [set(u) for u in unique_sets]
-        if pks:
-            unique_col_sets.append(set(pks))
-        for fk in fks:
-            fk.is_unique = set(fk.columns) in unique_col_sets
+        fks = group_foreign_keys(
+            fk_rows,
+            constraint="constraint_name",
+            column="column_name",
+            ref_table="foreign_table_name",
+            ref_column="foreign_column_name",
+        )
+        mark_one_to_one(fks, pks, unique_sets)
 
         return Table(
             name=table_name,
@@ -561,7 +545,9 @@ class SQLServerSession:
             try:
                 self._conn = pymssql.connect(**self._connect_params)
             except Exception as err:
-                raise RuntimeError(f"Failed to connect to SQL Server: {err}") from err
+                raise connection_error(
+                    "Failed to connect to SQL Server", err, secrets_in(self._connect_params, self.connection_string)
+                ) from None
         return self._conn
 
     def close(self) -> None:

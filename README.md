@@ -34,7 +34,7 @@ flowchart TD
 
 ## Status
 
-Active development — **v0.12.0 on [PyPI](https://pypi.org/project/relational-schema-analyzer/)**
+Active development — **v0.16.2 on [PyPI](https://pypi.org/project/relational-schema-analyzer/)**
 (`pip install relational-schema-analyzer`). All core phases (0–5) are implemented: the
 physical core (connectors, types, FK inference) extracted from `r2g`; a deterministic
 conceptual baseline that emits a contract-valid `{conceptualSchema, physicalMapping, metadata}`
@@ -228,9 +228,11 @@ Conceptual properties take `type` from `rdfs:range` (XSD integer types → `inte
 Sources: `postgresql`, `mysql`, `sqlserver`, `snowflake`, `duckdb`, `sqlite`, `databricks`, `csv`,
 plus two **data-catalog** sources (see `docs/DESIGN.md` §9.3.1): `dbt` (a dbt
 `manifest.json` — tests/contracts → constraints + FKs) and `osi` (an Open Semantic
-Interchange `*.osi.yaml` model — datasets/fields/primary_key/unique_keys → tables +
-constraints, `relationships` → FKs; OSI carries no column types, so types degrade to
-`temporal` for `is_time` fields and `string` otherwise). The `osi` source needs
+Interchange / Apache Ossie model, current or older layout — datasets/fields/primary_key/
+unique_keys → tables + constraints, `relationships` → FKs; tables and columns take their
+**physical** names from `source` and field expressions, keeping the model's business names
+in `extra['osiName']`; Ossie's logical `datatype` maps to a type, and without one types
+degrade to `temporal` for `is_time` fields and `string` otherwise). The `osi` source needs
 PyYAML: `pip install 'relational-schema-analyzer[osi]'`.
 
 **Declared-key overlay.** Some sources describe their tables faithfully and their *keys* not
@@ -267,7 +269,8 @@ and the bundle reports an `overlay_declared_keys` pattern, so a consumer can alw
 catalog-declared from human-declared from inferred. **A typo fails loudly** — unknown tables,
 unknown columns and misspelled keys are errors, because an overlay that silently does nothing
 is worse than none at all. `--overlay` works on every subcommand, with a live source or
-`--from-snapshot`; YAML overlays need PyYAML.
+`--from-snapshot`; YAML overlays need PyYAML. Tool-contract callers pass the same document
+as `analysisOptions.keyOverlay`, and the MCP tools take it as `key_overlay`.
 
 **Consumer metadata passthrough (0.2.0).** `Column` and `Table` carry an optional
 `extra: dict` that the analyzer never reads or interprets — it only guarantees the

@@ -248,7 +248,9 @@ model with no LLM. Rules:
 | Shared-PK-is-also-FK (table whose PK is an FK to parent) | candidate `rdfs:subClassOf` (inheritance) — flag for review |
 | Missing declared FKs | run `fk_inference` (name + value-overlap heuristics) → relationships marked lower confidence |
 
-Join-table detection reuses r2g's existing `_is_likely_join_table()` heuristic.
+Join-table detection is `baseline._is_join_table`: exactly two FKs whose columns form the PK. It
+is stricter than r2g's `_is_likely_join_table()`, and any other columns become relationship
+properties.
 
 ### LLM refinement (optional, additive)
 
@@ -451,9 +453,14 @@ cleanly. Priority order by fit:
    draft `0.2.0.dev0`). Its structural constructs map cleanly: `datasets` → tables (`source`
    `db.schema.table` → schema_name + `extra.osiSource`), `fields` → columns, `primary_key`
    → PK, `unique_keys` → unique constraints, and `relationships` (many-to-one) → **foreign
-   keys**; descriptions → comments. **Caveat:** OSI fields carry *no SQL type* (only a
-   per-dialect `expression` + `dimension.is_time`), so types degrade to `temporal` (is_time)
-   / `string` — a consumer needing precise types should introspect the warehouse directly.
+   keys**; descriptions → comments. Both layouts are read: one model at the top level
+   (current) and a `semantic_model:` list (older). **Names (#96):** dataset and field names
+   are often business names, so a table takes its physical name from the last part of
+   `source` and a column from its field's expression when that is a bare column; the model's
+   name is kept in `extra.osiName`, and a field whose expression is not a bare column is kept
+   under its own name with `extra.osiComputed`. **Types:** a field's logical `datatype`
+   (`Integer`, `DateTime`, ...) maps to a type; without one, types degrade to `temporal`
+   (is_time) / `string` — a consumer needing precise types should introspect the warehouse.
    Model-level `metrics` are aggregate expressions, not physical columns, so they are
    ignored. Pure YAML artifact — no live system; needs PyYAML (`[osi]` extra).
 3. **AWS Glue / Hive Metastore** — ubiquitous lakehouse catalogs (tables/columns/types/
@@ -467,7 +474,7 @@ datasets declare nothing even though the dialect supports constraints — yield 
 but no keys. That is fatal to the conceptual layer rather than merely lossy: `fk_inference`
 indexes candidate *targets* by declared primary key, so a schema with no PKs produces no
 relationships at all. The answer is a **declared-key overlay** (`overlay.py`,
-`--overlay FILE`): human-supplied PK/FK/UNIQUE merged onto a `PhysicalSchema`, where the
+`--overlay FILE`, or `analysisOptions.keyOverlay` in the tool contract): human-supplied PK/FK/UNIQUE merged onto a `PhysicalSchema`, where the
 catalog always wins, overlay keys stay labelled (`enforced=False`, `overlay:`-prefixed
 constraint names, an `overlay_declared_keys` pattern) so consumers can distinguish declared
 from overlaid from inferred, and a typo is an error rather than a silent no-op. It is

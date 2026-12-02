@@ -198,6 +198,546 @@ class TestNameHeuristic:
 # ── Candidate-key targets (surrogate PK + natural key) ─────────────
 
 
+def _pairs(out: list[InferredForeignKey]) -> set[tuple[str, str, str, str]]:
+    return {(c.table, c.columns[0], c.foreign_table, c.foreign_columns[0]) for c in out}
+
+
+_INT_PK = ("id", "integer", False, True)
+
+
+class TestPrefixedTableNames:
+    """Targets whose table name carries a role or copy prefix (#79).
+
+    Before this, ``fact_sales.customer_id`` found nothing in a schema whose customer
+    table is ``dim_customer``: name matching required the whole table name.
+    """
+
+    def test_star_schema_dimension_is_found(self):
+        s = _schema(
+            _tbl("dim_customer", [("customer_key", "integer", False, True)], pk=["customer_key"]),
+            _tbl("fact_sales", [_INT_PK, ("customer_id", "integer", False, False)], pk=["id"]),
+        )
+        out = infer_foreign_keys(s)
+        assert _pairs(out) == {("fact_sales", "customer_id", "dim_customer", "customer_key")}
+        assert "table-name prefix 'dim_'" in out[0].evidence[0]
+
+    def test_prefix_match_scores_below_the_same_exact_match(self):
+        exact = infer_foreign_keys(_schema(
+            _tbl("customers", [_INT_PK], pk=["id"]),
+            _tbl("orders", [_INT_PK, ("customer_id", "integer", False, False)], pk=["id"]),
+        ))
+        prefixed = infer_foreign_keys(_schema(
+            _tbl("dim_customers", [_INT_PK], pk=["id"]),
+            _tbl("orders", [_INT_PK, ("customer_id", "integer", False, False)], pk=["id"]),
+        ))
+        assert prefixed[0].confidence == pytest.approx(exact[0].confidence - 0.1)
+
+    def test_a_copy_refers_within_itself(self):
+        # OLD_ROOMS.hotel_id means OLD_HOTELS, never NEW_HOTELS. Upper case on purpose:
+        # migrated warehouses are where these copies live.
+        s = _schema(
+            _tbl("OLD_HOTELS", [_INT_PK], pk=["id"]),
+            _tbl("NEW_HOTELS", [_INT_PK], pk=["id"]),
+            _tbl("OLD_ROOMS", [_INT_PK, ("hotel_id", "integer", False, False)], pk=["id"]),
+            _tbl("NEW_ROOMS", [_INT_PK, ("hotel_id", "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {
+            ("OLD_ROOMS", "hotel_id", "OLD_HOTELS", "id"),
+            ("NEW_ROOMS", "hotel_id", "NEW_HOTELS", "id"),
+        }
+
+    def test_numbered_copies_are_prefixes_too(self):
+        s = _schema(
+            _tbl("v1_hotels", [_INT_PK], pk=["id"]),
+            _tbl("v2_hotels", [_INT_PK], pk=["id"]),
+            _tbl("v2_rooms", [_INT_PK, ("hotel_id", "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {("v2_rooms", "hotel_id", "v2_hotels", "id")}
+
+    def test_an_unprefixed_source_gets_every_copy_since_nothing_says_which(self):
+        s = _schema(
+            _tbl("old_hotels", [_INT_PK], pk=["id"]),
+            _tbl("new_hotels", [_INT_PK], pk=["id"]),
+            _tbl("bookings", [_INT_PK, ("hotel_id", "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {
+            ("bookings", "hotel_id", "old_hotels", "id"),
+            ("bookings", "hotel_id", "new_hotels", "id"),
+        }
+
+    def test_a_fact_table_means_the_dimension_not_the_staging_copy(self):
+        # dbt's default layout: staging and mart models in one schema. A staging model
+        # still refers within its own layer.
+        s = _schema(
+            _tbl("dim_customer", [_INT_PK], pk=["id"]),
+            _tbl("stg_customer", [_INT_PK], pk=["id"]),
+            _tbl("fact_sales", [_INT_PK, ("customer_id", "integer", False, False)], pk=["id"]),
+            _tbl("stg_orders", [_INT_PK, ("customer_id", "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {
+            ("fact_sales", "customer_id", "dim_customer", "id"),
+            ("stg_orders", "customer_id", "stg_customer", "id"),
+        }
+
+    def test_a_copy_without_its_own_twin_uses_the_one_there_is(self):
+        # old_rooms has no old_hotels, so new_hotels is the only hotels table.
+        s = _schema(
+            _tbl("new_hotels", [_INT_PK], pk=["id"]),
+            _tbl("old_rooms", [_INT_PK, ("hotel_id", "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {("old_rooms", "hotel_id", "new_hotels", "id")}
+
+    def test_an_exact_name_still_wins_over_a_prefixed_one(self):
+        # Existing answers must not change: with `customers` present, `stg_customers`
+        # is not proposed at all.
+        s = _schema(
+            _tbl("customers", [_INT_PK], pk=["id"]),
+            _tbl("stg_customers", [_INT_PK], pk=["id"]),
+            _tbl("orders", [_INT_PK, ("customer_id", "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {("orders", "customer_id", "customers", "id")}
+
+    def test_an_ordinary_first_word_is_not_a_prefix(self):
+        # `order_products` is not an `order_` copy of `products`.
+        s = _schema(
+            _tbl("order_products", [_INT_PK], pk=["id"]),
+            _tbl("order_items", [_INT_PK, ("product_id", "integer", False, False)], pk=["id"]),
+        )
+        assert infer_foreign_keys(s) == []
+
+    def test_type_check_still_applies_to_a_prefixed_target(self):
+        s = _schema(
+            _tbl("dim_customer", [("customer_key", "text", False, True)], pk=["customer_key"]),
+            _tbl("fact_sales", [_INT_PK, ("customer_id", "integer", False, False)], pk=["id"]),
+        )
+        assert infer_foreign_keys(s) == []
+
+    # camelCase / PascalCase prefixes, as legacy SQL Server and Access schemas write them (#83).
+
+    @pytest.mark.parametrize(
+        "target, source, column",
+        [
+            ("tblCustomer", "tblOrders", "customer_id"),
+            ("dimCustomer", "factSales", "customer_id"),
+            ("DimCustomer", "FactSales", "customer_id"),
+            # Split after `dim`, not at the last capital.
+            ("dimCustomerAccount", "factSales", "customer_account_id"),
+        ],
+    )
+    def test_camel_case_prefixes_are_recognised(self, target, source, column):
+        s = _schema(
+            _tbl(target, [_INT_PK], pk=["id"]),
+            _tbl(source, [_INT_PK, (column, "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {(source, column, target, "id")}
+
+    def test_a_pascal_case_version_prefix_splits_at_its_digit(self):
+        # `V2` holds no lower-case letter, but the digit already ends it.
+        s = _schema(
+            _tbl("V1Hotels", [_INT_PK], pk=["id"]),
+            _tbl("V2Hotels", [_INT_PK], pk=["id"]),
+            _tbl("V2Rooms", [_INT_PK, ("hotel_id", "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {("V2Rooms", "hotel_id", "V2Hotels", "id")}
+
+    @pytest.mark.parametrize("name", ["newsItems", "NEWSLETTERS", "dimension", "Newcomers", "OLDHotels", "tblx"])
+    def test_names_that_only_start_like_a_prefix_are_not_split(self, name):
+        from relational_schema_analyzer.fk_inference import _table_name_prefix
+
+        assert _table_name_prefix(name) is None
+
+    def test_camel_case_copies_stay_in_their_own_copy(self):
+        # The copy rule (#81) reads the same prefixes, so camelCase copies count there too.
+        s = _schema(
+            _keyed("oldRental", "rental_id"),
+            _keyed("newRental", "rental_id"),
+            _tbl("oldPayment", [_INT_PK, ("rental_id", "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {("oldPayment", "rental_id", "oldRental", "rental_id")}
+
+
+class TestPascalCaseExactNames:
+    """A multi-word PascalCase table matches a snake_case column by exact name (#88).
+
+    `customer_account` used to be compared only with `customeraccount`, so SQL Server,
+    MySQL and quoted Snowflake tables such as `CustomerAccount` were never found.
+    """
+
+    @pytest.mark.parametrize(
+        "table, column",
+        [
+            ("CustomerAccount", "customer_account_id"),
+            ("OrderLine", "order_line_id"),
+            ("customerAccount", "customer_account_id"),
+            ("OrderLines", "order_line_id"),  # plural, as for snake_case names
+        ],
+    )
+    def test_a_multi_word_pascal_case_table_is_found(self, table, column):
+        s = _schema(
+            _tbl(table, [_INT_PK], pk=["id"]),
+            _tbl("Orders", [_INT_PK, (column, "integer", False, False)], pk=["id"]),
+        )
+        out = infer_foreign_keys(s)
+        assert _pairs(out) == {("Orders", column, table, "id")}
+        assert "prefix" not in out[0].evidence[0]  # an exact match: no penalty
+
+    @pytest.mark.parametrize("table", ["customers", "CUSTOMERS", "Customers"])
+    def test_names_without_a_case_boundary_match_as_before(self, table):
+        s = _schema(
+            _tbl(table, [_INT_PK], pk=["id"]),
+            _tbl("orders", [_INT_PK, ("customer_id", "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {("orders", "customer_id", table, "id")}
+
+    def test_a_pascal_case_column_still_matches_through_the_lower_cased_name(self):
+        # `CustomerAccountID` is lower-cased before it is split, so it needs the table's
+        # `customeraccount` form; the snake_case form alone would lose this match.
+        s = _schema(
+            _tbl("CustomerAccount", [_INT_PK], pk=["id"]),
+            _tbl("Orders", [_INT_PK, ("CustomerAccountID", "integer", False, False)], pk=["id"]),
+        )
+        assert ("Orders", "CustomerAccountID", "CustomerAccount", "id") in _pairs(infer_foreign_keys(s))
+
+    def test_the_exact_pascal_case_table_outranks_a_prefixed_one(self):
+        # The one answer #88 changes: before, `dim_customer_account` was the only match.
+        s = _schema(
+            _tbl("CustomerAccount", [_INT_PK], pk=["id"]),
+            _tbl("dim_customer_account", [_INT_PK], pk=["id"]),
+            _tbl("Orders", [_INT_PK, ("customer_account_id", "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {("Orders", "customer_account_id", "CustomerAccount", "id")}
+
+    def test_an_acronym_stays_one_word(self):
+        # `SKUItem` has no lower-case letter before `I`, so it reads as `skuitem`, not
+        # `sku_item`. The same known limit as #83's prefixes.
+        from relational_schema_analyzer.fk_inference import _exact_name_forms
+
+        assert _exact_name_forms("SKUItem") == frozenset({"skuitem"})
+
+
+class TestPascalCaseColumns:
+    """A camelCase or PascalCase column is read with its case boundaries as underscores (#91).
+
+    `CustomerAccountID` lower-cased is `customeraccountid`, whose prefix never equals
+    `customer_account`, so the SQL Server norm missed snake_case tables. It now reads as
+    `customer_account_id` and scores like it, as arango-schema-analyzer scores them.
+    """
+
+    @pytest.mark.parametrize(
+        "table, column",
+        [
+            ("customer_account", "CustomerAccountID"),
+            ("order_line", "OrderLineId"),
+            ("customer_account", "customerAccountId"),
+            ("CustomerAccount", "CustomerAccountID"),
+        ],
+    )
+    def test_a_multi_word_pascal_case_column_finds_its_table(self, table, column):
+        s = _schema(
+            _tbl(table, [_INT_PK], pk=["id"]),
+            _tbl("orders", [_INT_PK, (column, "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {("orders", column, table, "id")}
+
+    def test_a_pascal_case_column_scores_like_its_snake_case_twin(self):
+        def score(column: str) -> tuple[str, float]:
+            s = _schema(
+                _tbl("customer", [_INT_PK], pk=["id"]),
+                _tbl("orders", [_INT_PK, (column, "integer", False, False)], pk=["id"]),
+            )
+            (c,) = infer_foreign_keys(s)
+            return c.method, c.confidence
+
+        assert score("CustomerID") == score("customer_id") == ("name_suffix", pytest.approx(0.85))
+
+    def test_a_table_named_without_separators_is_still_found(self):
+        # The lower-cased reading still runs, at its old weak score.
+        s = _schema(
+            _tbl("customeraccount", [_INT_PK], pk=["id"]),
+            _tbl("orders", [_INT_PK, ("CustomerAccountID", "integer", False, False)], pk=["id"]),
+        )
+        (c,) = infer_foreign_keys(s)
+        assert (c.foreign_table, c.method) == ("customeraccount", "name_no_underscore")
+
+    def test_one_target_never_takes_two_of_the_columns_slots(self):
+        # Both readings find `CustomerAccount`; only the lower-cased one finds
+        # `customeraccount`. Its score ties with the lower-cased duplicate, so without
+        # the guard the duplicate would take the last slot and push it out.
+        s = _schema(
+            _tbl("CustomerAccount", [_INT_PK], pk=["id"]),
+            _tbl("customeraccount", [_INT_PK], pk=["id"]),
+            _tbl("orders", [_INT_PK, ("CustomerAccountID", "integer", False, False)], pk=["id"]),
+        )
+        out = infer_foreign_keys(s, options=InferenceOptions(max_candidates_per_column=2))
+        assert {c.foreign_table for c in out} == {"CustomerAccount", "customeraccount"}
+
+    def test_a_pascal_case_column_matches_a_named_key(self):
+        # The `{prefix}_{key}` pattern now applies too: `StatusCode` reads as
+        # `status_code` and finds `status.code`, as `status_code` does (PR #92 review).
+        # Columns that only look like it (`OrderDate`, `CreatedBy`, `IsActive`) need a
+        # table and key of those names, so they still find nothing here.
+        s = _schema(
+            _tbl("status", [("code", "text", False, True)], pk=["code"]),
+            _tbl(
+                "orders",
+                [_INT_PK, ("StatusCode", "text", False, False), ("OrderDate", "date", True, False),
+                 ("CreatedBy", "text", True, False), ("IsActive", "boolean", True, False)],
+                pk=["id"],
+            ),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {("orders", "StatusCode", "status", "code")}
+
+    def test_a_snake_case_column_is_matched_exactly_as_before(self):
+        s = _schema(
+            _tbl("customers", [_INT_PK], pk=["id"]),
+            _tbl("orders", [_INT_PK, ("customer_id", "integer", False, False)], pk=["id"]),
+        )
+        (c,) = infer_foreign_keys(s)
+        assert (c.foreign_table, c.method, c.confidence) == ("customers", "name_suffix", pytest.approx(0.85))
+
+
+def _text_keyed(name: str, key: str) -> Table:
+    return _tbl(name, [(key, "text", False, True)], pk=[key])
+
+
+def _with_text_column(name: str, column: str) -> Table:
+    return _tbl(name, [_INT_PK, (column, "text", False, False)], pk=["id"])
+
+
+class TestKeyNameCaseForms:
+    """Matching a column to another table's key by name ignores camelCase (#93).
+
+    `ProductSku` was compared as `productsku` with `product_sku`, so a PascalCase column
+    and a snake_case key (or the reverse) never matched. arango-schema-analyzer, which
+    strips separators before comparing, matched both.
+    """
+
+    @pytest.mark.parametrize(
+        "key, column",
+        [
+            ("product_sku", "ProductSku"),
+            ("ProductSku", "product_sku"),
+            ("customer_code", "customerCode"),
+        ],
+    )
+    def test_a_key_matches_across_case_styles(self, key, column):
+        s = _schema(_text_keyed("products", key), _with_text_column("order_items", column))
+        (c,) = infer_foreign_keys(s)
+        assert (c.foreign_table, c.foreign_columns[0], c.method) == ("products", key, "pk_name_match")
+
+    @pytest.mark.parametrize(
+        "key, column",
+        [("product_sku", "product_sku"), ("ProductSku", "ProductSku"), ("ProductSku", "productsku")],
+    )
+    def test_matches_that_already_worked_are_unchanged(self, key, column):
+        s = _schema(_text_keyed("products", key), _with_text_column("order_items", column))
+        (c,) = infer_foreign_keys(s)
+        assert (c.foreign_table, c.method, c.confidence) == ("products", "pk_name_match", pytest.approx(0.65))
+
+    def test_one_key_never_takes_two_of_the_columns_slots(self):
+        # `ProductSku` finds `products.ProductSku` by both lookups and `skus.product_sku`
+        # by the snake_case one only. Without the de-duplication, the repeat would take
+        # the second slot and push `skus` out.
+        s = _schema(
+            _text_keyed("products", "ProductSku"),
+            _text_keyed("skus", "product_sku"),
+            _with_text_column("order_items", "ProductSku"),
+        )
+        out = infer_foreign_keys(s, options=InferenceOptions(max_candidates_per_column=2))
+        assert {c.foreign_table for c in out} == {"products", "skus"}
+
+    def test_a_new_form_never_repeats_a_name_match_and_pushes_out_another(self):
+        # `user_id` finds `Users.UserId` by name; through the new `user_id` form it
+        # would find it again by key name, tie `user_profile.user_id` at 0.65 and take
+        # the column's third slot (PR #94 review). Main showed all three.
+        s = _schema(
+            _tbl("Users", [("UserId", "integer", False, True)], pk=["UserId"]),
+            _tbl("user", [_INT_PK], pk=["id"]),
+            _tbl("user_profile", [("user_id", "integer", False, True)], pk=["user_id"]),
+            _tbl("orders", [_INT_PK, ("user_id", "integer", False, False)], pk=["id"]),
+        )
+        found = {(c.foreign_table, c.foreign_columns[0]) for c in infer_foreign_keys(s) if c.table == "orders"}
+        assert found == {("Users", "UserId"), ("user", "id"), ("user_profile", "user_id")}
+
+    def test_key_name_repeats_from_main_are_left_as_they_are(self):
+        # Records main's behaviour, deliberately unchanged by #93: an exact-name repeat
+        # (`customers.customer_id` by name and by key name) still takes a slot, so
+        # `customer_stats` is lost. #95 is the fix; update this test there.
+        s = _schema(
+            _tbl("customers", [("customer_id", "integer", False, True)], pk=["customer_id"]),
+            _tbl("customer_profile", [("customer_id", "integer", False, True)], pk=["customer_id"]),
+            _tbl("customer_stats", [("customer_id", "integer", False, True)], pk=["customer_id"]),
+            _tbl("orders", [_INT_PK, ("customer_id", "integer", False, False)], pk=["id"]),
+        )
+        found = {c.foreign_table for c in infer_foreign_keys(s) if c.table == "orders"}
+        assert found == {"customers", "customer_profile"}
+
+    def test_the_copy_rule_applies_to_the_combined_matches(self):
+        s = _schema(
+            _text_keyed("old_rental", "RentalCode"),
+            _text_keyed("new_rental", "RentalCode"),
+            _with_text_column("old_payment", "rental_code"),
+        )
+        assert {c.foreign_table for c in infer_foreign_keys(s)} == {"old_rental"}
+
+
+def _film_actor(name: str) -> Table:
+    """A junction table with a composite primary key, Pagila's `film_actor` shape."""
+    return _tbl(
+        name,
+        [("actor_id", "integer", False, True), ("film_id", "integer", False, True)],
+        pk=["actor_id", "film_id"],
+    )
+
+
+def _keyed(name: str, key: str) -> Table:
+    return _tbl(name, [(key, "integer", False, True)], pk=[key])
+
+
+class TestCopyTwins:
+    """A copy of a schema refers within itself (#81).
+
+    With an `old_` and a `new_` copy in one schema, the passes that ignore table names
+    linked each table to its own twin in the other copy: 136 such links on a two-copy
+    Pagila, every one wrong.
+    """
+
+    def test_a_composite_key_is_not_matched_against_its_twin(self):
+        s = _schema(_film_actor("old_film_actor"), _film_actor("new_film_actor"))
+        assert not any(c.method == "composite" for c in infer_foreign_keys(s))
+
+    def test_a_key_name_match_stays_in_its_own_copy(self):
+        # `old_payment.rental_id` matches the key of both rental tables by name.
+        s = _schema(
+            _keyed("old_rental", "rental_id"),
+            _keyed("new_rental", "rental_id"),
+            _tbl("old_payment", [_INT_PK, ("rental_id", "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {("old_payment", "rental_id", "old_rental", "rental_id")}
+
+    def test_a_shared_table_stays_open_to_every_copy(self):
+        s = _schema(
+            _keyed("store", "store_id"),
+            _tbl("old_staff", [_INT_PK, ("store_id", "integer", False, False)], pk=["id"]),
+            _tbl("new_staff", [_INT_PK, ("store_id", "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {
+            ("old_staff", "store_id", "store", "store_id"),
+            ("new_staff", "store_id", "store", "store_id"),
+        }
+
+    def test_the_other_copys_table_is_used_when_this_copy_has_none(self):
+        s = _schema(
+            _keyed("new_rental", "rental_id"),
+            _tbl("old_payment", [_INT_PK, ("rental_id", "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {("old_payment", "rental_id", "new_rental", "rental_id")}
+
+    def test_a_role_prefix_is_not_a_copy(self):
+        # `fact_order` existing says nothing against `fact_order.order_key → dim_order`:
+        # a fact pointing at its dimension, not a twin.
+        s = _schema(
+            _keyed("dim_order", "order_key"),
+            _tbl("fact_order", [_INT_PK, ("order_key", "integer", False, False)], pk=["id"]),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {("fact_order", "order_key", "dim_order", "order_key")}
+
+    def test_role_prefixes_never_filter_each_other(self):
+        # Were `fact_` a copy, `fact_customer` holding the key would push out
+        # `dim_customer` (#85).
+        s = _schema(
+            _keyed("dim_customer", "customer_code"),
+            _keyed("fact_customer", "customer_code"),
+            _tbl("fact_sales", [_INT_PK, ("customer_code", "integer", False, False)], pk=["id"]),
+        )
+        assert ("fact_sales", "customer_code", "dim_customer", "customer_code") in _pairs(infer_foreign_keys(s))
+
+    def test_a_shared_table_survives_beside_the_own_copy_match(self):
+        # Only the *other copy's* match is dropped; a table outside every copy stays (#85).
+        s = _schema(
+            _keyed("old_rental", "rental_id"),
+            _keyed("new_rental", "rental_id"),
+            _keyed("rental_archive", "rental_id"),
+            _tbl("old_payment", [_INT_PK, ("rental_id", "integer", False, False)], pk=["id"]),
+        )
+        found = {foreign for _, _, foreign, _ in _pairs(infer_foreign_keys(s))}
+        assert {"old_rental", "rental_archive"} <= found
+        assert "new_rental" not in found
+
+    def test_pipeline_layers_are_copies(self):
+        # `stg_` is a copy of `raw_`: their composite twins must not link either.
+        s = _schema(_film_actor("raw_film_actor"), _film_actor("stg_film_actor"))
+        assert not any(c.method == "composite" for c in infer_foreign_keys(s))
+
+    # A migration mapping table names the other copy on purpose (PR #84 review). Refusing
+    # every cross-copy link dropped these, which main finds.
+
+    def test_a_column_naming_the_other_copys_table_keeps_its_link(self):
+        s = _schema(
+            _keyed("old_hotels", "id"),
+            _keyed("new_hotels", "id"),
+            _tbl(
+                "new_hotel_xref",
+                [_INT_PK, ("old_hotel_id", "integer", False, False), ("new_hotel_id", "integer", False, False)],
+                pk=["id"],
+            ),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {
+            ("new_hotel_xref", "old_hotel_id", "old_hotels", "id"),
+            ("new_hotel_xref", "new_hotel_id", "new_hotels", "id"),
+        }
+
+    def test_a_key_only_the_other_copy_has_keeps_its_link(self):
+        s = _schema(
+            _keyed("old_hotels", "old_hotel_code"),
+            _keyed("new_hotels", "new_hotel_code"),
+            _tbl(
+                "new_hotel_xref",
+                [_INT_PK, ("old_hotel_code", "integer", False, False), ("new_hotel_code", "integer", False, False)],
+                pk=["id"],
+            ),
+        )
+        assert _pairs(infer_foreign_keys(s)) == {
+            ("new_hotel_xref", "old_hotel_code", "old_hotels", "old_hotel_code"),
+            ("new_hotel_xref", "new_hotel_code", "new_hotels", "new_hotel_code"),
+        }
+
+    def test_a_composite_reference_within_one_copy_is_kept(self):
+        # The `new_` copy holds the same key, but `old_rental → old_inventory` stays in its
+        # own copy: nothing is crossed.
+        pair = [("film_id", "integer", False, True), ("store_id", "integer", False, True)]
+        rental_cols = [_INT_PK] + [(n, t, nul, False) for n, t, nul, _ in pair]
+        s = _schema(
+            _tbl("old_inventory", pair, pk=["film_id", "store_id"]),
+            _tbl("new_inventory", pair, pk=["film_id", "store_id"]),
+            _tbl("old_rental", rental_cols, pk=["id"]),
+        )
+        composite = {(c.table, c.foreign_table) for c in infer_foreign_keys(s) if c.method == "composite"}
+        assert ("old_rental", "old_inventory") in composite
+        assert ("old_rental", "new_inventory") not in composite
+
+    def test_a_composite_key_only_the_other_copy_has_keeps_its_link(self):
+        # `old_booking`'s key is not one the `new_` copy holds, so this is a reference.
+        pair = [("hotel_ref", "integer", False, True), ("room_ref", "integer", False, True)]
+        s = _schema(
+            _tbl("old_booking", pair, pk=["hotel_ref", "room_ref"]),
+            _tbl("new_booking_map", [_INT_PK] + [(n, t, nul, False) for n, t, nul, _ in pair], pk=["id"]),
+        )
+        assert any(
+            c.method == "composite" and c.table == "new_booking_map" and c.foreign_table == "old_booking"
+            for c in infer_foreign_keys(s)
+        )
+
+
+def test_every_table_name_prefix_is_either_a_copy_or_a_role():
+    # A prefix added later must be classified on purpose: counting it as a copy removes
+    # suggestions, so it must not happen by default (PR #84 review).
+    from relational_schema_analyzer import fk_inference as fk
+
+    assert fk._COPY_PREFIXES | fk._ROLE_PREFIXES == fk._TABLE_NAME_PREFIXES
+    assert not fk._COPY_PREFIXES & fk._ROLE_PREFIXES
+
+
 def _keyed_tbl(
     name: str,
     cols: list[tuple[str, str, bool, bool]],
@@ -550,6 +1090,24 @@ class TestSamplerIntegration:
             sampler=angry,
         )
         assert len(out) == 1
+
+    def test_a_sampler_on_its_own_is_used(self):
+        # It used to be ignored unless sample_overlap=True was also passed (#60), so a
+        # caller handing over a sampler got name-only scores and no sign of why.
+        out = infer_foreign_keys(self._schema(), sampler=lambda *args: 0.0)
+        assert out == []  # the zero overlap vetoed the only candidate
+
+    def test_sample_overlap_false_still_turns_a_sampler_off(self):
+        s = self._schema()
+        out = infer_foreign_keys(
+            s, options=InferenceOptions(sample_overlap=False), sampler=lambda *args: 0.0
+        )
+        assert [c.confidence for c in out] == [c.confidence for c in infer_foreign_keys(s)]
+
+    def test_sample_overlap_without_a_sampler_changes_nothing(self):
+        s = self._schema()
+        out = infer_foreign_keys(s, options=InferenceOptions(sample_overlap=True))
+        assert out == infer_foreign_keys(s)
 
     def test_sampler_none_is_neutral(self):
         s = self._schema()
@@ -1183,3 +1741,57 @@ class TestPostgresSamplerGovernance:
         plain = create_value_sampler("postgresql", "postgresql://x/y")
         assert (plain.max_queries, plain.statement_timeout_s, plain.query_tag) == (None, None, None)
 
+
+
+class TestSharedSamplerPlumbing:
+    """MySQL, SQL Server and Databricks now share one connection path and one two-pass
+    decision with DuckDB (#59), so they behave alike where they used to differ."""
+
+    class _Conn:
+        def __init__(self, results):
+            self.results, self.sql = list(results), []
+
+        def cursor(self):
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def execute(self, sql, params=()):
+            self.sql.append(sql)
+            result = self.results.pop(0)
+            if isinstance(result, Exception):
+                raise result
+            self._row = result
+
+        def fetchone(self):
+            return self._row
+
+        def close(self):
+            pass
+
+    @staticmethod
+    def _sampler(cls, conn):
+        sampler = cls.__new__(cls)
+        sampler.limit, sampler.schema_name, sampler.catalog, sampler._conn = 100, "s", "c", conn
+        return sampler
+
+    @pytest.mark.parametrize(
+        "cls", [MySQLValueSampler, SQLServerValueSampler, DatabricksValueSampler]
+    )
+    def test_a_failed_normalized_pass_keeps_the_strict_score(self, cls):
+        """MySQL and SQL Server used to discard a good strict score when the second,
+        normalized query failed; Postgres, Databricks and DuckDB kept it."""
+        conn = self._Conn([(0.5,), RuntimeError("normalized query failed")])
+        assert self._sampler(cls, conn)("child", "pid", "parent", "id") == pytest.approx(0.5)
+
+    @pytest.mark.parametrize(
+        "cls", [MySQLValueSampler, SQLServerValueSampler, DatabricksValueSampler]
+    )
+    def test_an_empty_sample_spends_one_query_not_two(self, cls):
+        conn = self._Conn([(None,)])
+        assert self._sampler(cls, conn)("child", "pid", "parent", "id") is None
+        assert len(conn.sql) == 1, "nothing to compare, so no normalized pass"

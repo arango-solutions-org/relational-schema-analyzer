@@ -16,6 +16,7 @@ Run with::
     RUN_INTEGRATION=1 \\
       RSA_PG_DSN=postgresql://user:pw@localhost:5432/db \\
       RSA_MYSQL_DSN=mysql://root:@127.0.0.1:3306/rsa_it \\
+      RSA_MSSQL_DSN='mssql://sa:pw@127.0.0.1:1433/rsa_it' \\
       pytest tests/integration/test_sampler_probes.py
 
 Each dialect is independently skipped when its DSN is absent, and each builds and
@@ -60,6 +61,7 @@ _PG_DDL = [
             id INT PRIMARY KEY, name TEXT, zip TEXT, city TEXT, state TEXT,
             tags TEXT, plan_code TEXT, region_code TEXT)""",
     f"INSERT INTO {SCHEMA}.customers VALUES {_ROWS}",
+    f"ALTER TABLE {SCHEMA}.customers ADD COLUMN ghost TEXT",  # #62: never holds a value
 ]
 
 # MySQL has no CREATE SCHEMA distinct from CREATE DATABASE, and the sampler's
@@ -78,6 +80,7 @@ _MYSQL_DDL = [
            state VARCHAR(10), tags VARCHAR(80), plan_code VARCHAR(20),
            region_code VARCHAR(20))""",
     f"INSERT INTO customers VALUES {_ROWS}",
+    "ALTER TABLE customers ADD COLUMN ghost VARCHAR(20)",  # #62: never holds a value
 ]
 
 _MYSQL_TEARDOWN = [
@@ -85,6 +88,27 @@ _MYSQL_TEARDOWN = [
     "DROP TABLE IF EXISTS plans",
     "DROP TABLE IF EXISTS regions",
 ]
+
+
+# SQL Server: tables in the DSN's database, schema dbo. SQL Server was never run live
+# by any test before this dialect was added (#59).
+_MSSQL_DDL = [
+    "DROP TABLE IF EXISTS customers",
+    "DROP TABLE IF EXISTS plans",
+    "DROP TABLE IF EXISTS regions",
+    "CREATE TABLE plans (code NVARCHAR(20) PRIMARY KEY)",
+    "INSERT INTO plans VALUES ('gold'),('silver'),('bronze'),('platinum')",
+    "CREATE TABLE regions (code NVARCHAR(20) PRIMARY KEY)",
+    "INSERT INTO regions VALUES ('EU'),('US')",
+    """CREATE TABLE customers (
+           id INT PRIMARY KEY, name NVARCHAR(50), zip NVARCHAR(10), city NVARCHAR(50),
+           state NVARCHAR(10), tags NVARCHAR(80), plan_code NVARCHAR(20),
+           region_code NVARCHAR(20))""",
+    f"INSERT INTO customers VALUES {_ROWS}",
+    "ALTER TABLE customers ADD ghost NVARCHAR(20)",  # #62: never holds a value
+]
+
+_MSSQL_TEARDOWN = _MYSQL_TEARDOWN
 
 
 def _pg_setup(dsn: str, statements: list[str]) -> None:
@@ -106,6 +130,20 @@ def _mysql_setup(dsn: str, statements: list[str]) -> None:
                 cur.execute(stmt)
 
 
+def _mssql_setup(dsn: str, statements: list[str]) -> None:
+    from relational_schema_analyzer.connectors.mssql import _parse_mssql_url
+
+    import pymssql
+
+    conn = pymssql.connect(**_parse_mssql_url(dsn), autocommit=True)
+    try:
+        cur = conn.cursor()
+        for stmt in statements:
+            cur.execute(stmt)
+    finally:
+        conn.close()
+
+
 def _pg_sampler(dsn: str):
     from relational_schema_analyzer.fk_inference import PostgresValueSampler
 
@@ -120,6 +158,12 @@ def _mysql_sampler(dsn: str):
     return MySQLValueSampler(dsn, schema_name=database)
 
 
+def _mssql_sampler(dsn: str):
+    from relational_schema_analyzer.fk_inference import SQLServerValueSampler
+
+    return SQLServerValueSampler(dsn, schema_name="dbo")
+
+
 # dialect -> (dsn env var, driver module, setup fn, ddl, teardown, sampler factory)
 _DIALECTS = {
     "postgresql": (
@@ -129,6 +173,10 @@ _DIALECTS = {
     "mysql": (
         "RSA_MYSQL_DSN", "pymysql", _mysql_setup, _MYSQL_DDL,
         _MYSQL_TEARDOWN, _mysql_sampler,
+    ),
+    "sqlserver": (
+        "RSA_MSSQL_DSN", "pymssql", _mssql_setup, _MSSQL_DDL,
+        _MSSQL_TEARDOWN, _mssql_sampler,
     ),
 }
 
@@ -177,6 +225,16 @@ class TestDenormalizationProbesLive:
     def test_delimiter_rate(self, sampler):
         assert sampler.delimiter_rate("customers", "tags", ",") == 0.5
         assert sampler.delimiter_rate("customers", "city", ",") == 0.0
+
+    def test_an_empty_column_is_not_measured(self, sampler):
+        """#62: no value to measure is None on every engine, not a 0.0 on most of them."""
+        assert sampler.distinct_ratio("customers", "ghost") is None
+        assert sampler.delimiter_rate("customers", "ghost", ",") is None
+        assert sampler.group_single_valued("customers", ["ghost"], "city") is None
+
+    def test_delimiter_rate_reads_a_non_text_column(self, sampler):
+        """A measured zero, not a failed query: Postgres's strpos refuses an integer."""
+        assert sampler.delimiter_rate("customers", "id", ",") == 0.0
 
     def test_probes_degrade_to_none_on_missing_table(self, sampler):
         assert sampler.distinct_ratio("nosuchtable", "plan_code") is None

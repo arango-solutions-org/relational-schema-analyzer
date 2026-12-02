@@ -1,4 +1,4 @@
-"""SQLite source connector (introspection only).
+"""SQLite source connector: introspection and bulk reads.
 
 SQLite ships with Python, so this connector needs no optional dependency. It reads
 the catalog through SQLite's table-valued pragma functions (``pragma_table_xinfo``,
@@ -22,16 +22,23 @@ column list points at the target's primary key, as in SQLite.
 
 A unique index counts as a uniqueness guarantee when it covers whole columns and is
 not partial; a partial unique index guarantees nothing about the rows it excludes.
+
+:meth:`SqliteConnector.open_session` reads rows (:class:`SqliteSession`), so callers
+that need values, such as a caller sampling rows to name columns, can use SQLite like
+any other database. The session holds one read transaction, so every table it reads
+comes from the same snapshot of the file.
 """
 
 from __future__ import annotations
 
+import csv
 import sqlite3
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 from ..log import get_logger
-from ..types import Column, ForeignKey, Schema, SourceProvenance, Table
+from ..types import ForeignKey, Schema, SourceProvenance
+from .base import build_table
 
 logger = get_logger(__name__)
 
@@ -71,6 +78,10 @@ class SqliteConnector:
         self.schema_name = "main"
         self.database = Path(sqlite_path(connection_string)).stem or connection_string
 
+    def open_session(self) -> "SqliteSession":
+        """A read-only bulk-read session over the file (:class:`SqliteSession`)."""
+        return SqliteSession(self.connection_string)
+
     def get_schema(self) -> Schema:
         try:
             conn = connect_read_only(self.connection_string)
@@ -109,11 +120,12 @@ class SqliteConnector:
         by_lower = {name.lower(): name for name in names}
         pks = {name: self._primary_key(columns[name]) for name in names}
         for name, kind in rows:
-            schema.tables[name] = self._build_table(
-                table_name=name,
+            schema.tables[name] = build_table(
+                name=name,
+                schema_name=self.schema_name,
                 is_view=(kind == "view"),
                 columns=columns[name],
-                pk=pks[name],
+                primary_key=pks[name],
                 unique_sets=self._unique_sets(conn, name) if kind == "table" else [],
                 fks=(
                     self._foreign_keys(conn, name, by_lower, columns, pks)
@@ -229,48 +241,116 @@ class SqliteConnector:
             )
         return fks
 
-    def _build_table(
+
+def quote_identifier(name: str) -> str:
+    """A SQLite identifier in double quotes, with any embedded quote doubled."""
+    return '"' + name.replace('"', '""') + '"'
+
+
+class SqliteSession:
+    """Bulk-read session for :class:`SqliteConnector`.
+
+    Opens the file read-only on first use and holds one read transaction until
+    :meth:`close`, so every table read in the session sees the same snapshot even if
+    another process writes to the file meanwhile. Table and column names are quoted,
+    never trusted: a name with a double quote in it is read, not executed.
+    """
+
+    def __init__(self, connection_string: str) -> None:
+        self.connection_string = connection_string
+        self._conn: Optional[sqlite3.Connection] = None
+
+    @property
+    def connection(self) -> sqlite3.Connection:
+        if self._conn is None:
+            try:
+                conn = connect_read_only(self.connection_string)
+            except (RuntimeError, sqlite3.Error) as err:
+                raise RuntimeError(f"Failed to open SQLite database: {err}") from err
+            conn.isolation_level = None  # transactions are ours to open
+            conn.execute("BEGIN")
+            self._conn = conn
+        return self._conn
+
+    def close(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except sqlite3.Error:
+                pass
+            self._conn = None
+
+    def __enter__(self) -> "SqliteSession":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+    @staticmethod
+    def _select(
+        what: str, table: str, since_column: Optional[str], since_value: Optional[str]
+    ) -> tuple[str, tuple[Any, ...]]:
+        sql = f"SELECT {what} FROM {quote_identifier(table)}"  # noqa: S608
+        if since_column and since_value is not None:
+            return f"{sql} WHERE {quote_identifier(since_column)} >= ?", (since_value,)
+        return sql, ()
+
+    def count_rows(
         self,
+        table: str,
         *,
-        table_name: str,
-        is_view: bool,
-        columns: list[dict[str, Any]],
-        pk: list[str],
-        unique_sets: list[list[str]],
-        fks: list[ForeignKey],
-    ) -> Table:
-        pk_set = set(pk)
-        single_unique = {u[0] for u in unique_sets if len(u) == 1}
-        if len(pk) == 1:
-            single_unique.add(pk[0])
+        since_column: Optional[str] = None,
+        since_value: Optional[str] = None,
+    ) -> int:
+        sql, params = self._select("count(*)", table, since_column, since_value)
+        row = self.connection.execute(sql, params).fetchone()
+        return int(row[0]) if row else 0
 
-        built = [
-            Column(
-                name=c["name"],
-                data_type=c["data_type"],
-                is_nullable=c["is_nullable"],
-                is_primary_key=c["name"] in pk_set,
-                is_unique=c["name"] in single_unique,
-                default=c["default"],
-                comment=None,
-                ordinal=c["ordinal"],
-            )
-            for c in columns
-        ]
+    def stream_rows(
+        self,
+        table: str,
+        *,
+        batch_size: int = 10_000,
+        since_column: Optional[str] = None,
+        since_value: Optional[str] = None,
+    ) -> Iterator[dict[str, Any]]:
+        sql, params = self._select("*", table, since_column, since_value)
+        cur = self.connection.execute(sql, params)
+        try:
+            names = [d[0] for d in cur.description or []]
+            while True:
+                rows = cur.fetchmany(max(1, batch_size))
+                if not rows:
+                    return
+                for row in rows:
+                    yield dict(zip(names, row))
+        finally:
+            cur.close()
 
-        unique_sets_as_sets = [set(u) for u in unique_sets]
-        if pk:
-            unique_sets_as_sets.append(set(pk))
-        for fk in fks:
-            fk.is_unique = set(fk.columns) in unique_sets_as_sets
+    def dump_table_to_csv(
+        self,
+        table: str,
+        out_path: Path,
+        *,
+        header: bool = True,
+    ) -> int:
+        """Write *table* as CSV (empty string for NULL); return the data-row count."""
+        out_path = Path(out_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        sql, _ = self._select("*", table, None, None)
+        cur = self.connection.execute(sql)
+        total = 0
+        try:
+            with out_path.open("w", encoding="utf-8", newline="") as f:
+                writer = csv.writer(f, lineterminator="\n")
+                if header:
+                    writer.writerow([d[0] for d in cur.description or []])
+                for row in cur:
+                    writer.writerow(["" if v is None else v for v in row])
+                    total += 1
+        finally:
+            cur.close()
+        return total
 
-        return Table(
-            name=table_name,
-            columns=built,
-            primary_key=pk,
-            foreign_keys=fks,
-            is_view=is_view,
-            comment=None,
-            schema_name=self.schema_name,
-            unique_constraints=[list(u) for u in unique_sets],
-        )
+
+__all__ = ["SqliteConnector", "SqliteSession", "connect_read_only", "sqlite_path"]

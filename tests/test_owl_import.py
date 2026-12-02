@@ -18,6 +18,7 @@ from relational_schema_analyzer import (
     export_owl_turtle,
     import_owl_bundle,
 )
+from relational_schema_analyzer.owl_export import DEFAULT_OWL_BASE_IRI
 from relational_schema_analyzer.types import Column, ForeignKey, PhysicalSchema, Table
 
 rdflib = pytest.importorskip("rdflib")
@@ -230,7 +231,9 @@ class TestExportVocabulary:
 
     def test_jsonld_writes_ordered_key_annotations(self, analysis):
         doc = export_owl_jsonld(analysis)
-        nodes = {n["@id"]: n for n in doc["@graph"]}
+        # JSON-LD ids are full IRIs since #63, so look nodes up by their local name.
+        base = DEFAULT_OWL_BASE_IRI
+        nodes = {n["@id"].removeprefix(base): n for n in doc["@graph"]}
         assert json.loads(nodes["Accounts"]["phys:primaryKey"]) == ["REGION", "ACCOUNT_NO"]
         fk = nodes["Orders_Accounts"]
         assert json.loads(fk["phys:fromColumnOrder"]) == ["ACCT_REGION", "ACCT_NO"]

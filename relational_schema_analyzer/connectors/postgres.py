@@ -33,7 +33,9 @@ from ..bitemporal import EVENT
 from ..bitemporal import to_iso as _iso
 from ..check_enum import enrich_check_constraint
 from ..log import get_logger
+from ..redact import connection_error, secrets_in
 from ..types import CheckConstraint, Column, ForeignKey, Schema, SourceProvenance, Table
+from .base import group_foreign_keys, mark_one_to_one, quote_identifier, unique_columns
 
 logger = get_logger(__name__)
 
@@ -117,35 +119,6 @@ def annotate_partition_metadata(
                 parent.foreign_keys.append(fk)
 
 
-def preview_table_rows(
-    connection_string: str,
-    schema_name: str,
-    table_name: str,
-    limit: int,
-) -> list[dict]:
-    """Return up to ``limit`` rows from ``schema_name.table_name`` as JSON-safe dicts.
-
-    Both identifiers are bound through psycopg's ``sql.Identifier`` so they are
-    never string-interpolated into SQL. Callers MUST still validate
-    ``table_name`` against a trusted schema snapshot first — this guards against
-    quoting bugs, not against previewing an arbitrary table. Shared by the UI
-    and MCP preview endpoints.
-    """
-    from psycopg import sql
-
-    from .base import serialize_rows
-
-    query = sql.SQL("SELECT * FROM {}.{} LIMIT %s").format(
-        sql.Identifier(schema_name),
-        sql.Identifier(table_name),
-    )
-    with psycopg.connect(connection_string, row_factory=dict_row) as conn:
-        with conn.cursor() as cur:
-            cur.execute(query, (limit,))
-            rows = cur.fetchall()
-    return serialize_rows(rows)
-
-
 class PostgresConnector:
     def __init__(
         self,
@@ -226,7 +199,11 @@ class PostgresConnector:
                     partition_rows = cur.fetchall()
 
         except Exception as e:
-            raise RuntimeError(f"Failed to fetch schema from PostgreSQL: {e}")
+            # ``from None``: the driver's exception would otherwise print in any traceback,
+            # unmasked (#57). Without it the raise also chained implicitly.
+            raise connection_error(
+                "Failed to fetch schema from PostgreSQL", e, secrets_in(self.connection_string)
+            ) from None
 
         annotate_partition_metadata(schema, partition_rows)
         return schema
@@ -345,16 +322,15 @@ class PostgresConnector:
               AND tc.table_schema = kcu.table_schema
             WHERE tc.constraint_type = 'PRIMARY KEY'
               AND tc.table_schema = %s
-              AND tc.table_name = %s;
+              AND tc.table_name = %s
+            ORDER BY kcu.ordinal_position;
             """,
             (self.schema_name, table_name),
         )
         pks = [row["column_name"] for row in cur.fetchall()]
 
         unique_sets = self._fetch_unique_constraints(cur, table_name, pks)
-        single_unique = {u[0] for u in unique_sets if len(u) == 1}
-        if len(pks) == 1:
-            single_unique.add(pks[0])
+        single_unique = unique_columns(pks, unique_sets)
 
         columns = []
         for c in columns_data:
@@ -398,27 +374,14 @@ class PostgresConnector:
         )
         fks_data = cur.fetchall()
 
-        grouped: OrderedDict[str, dict] = OrderedDict()
-        for fk in fks_data:
-            cname = fk["constraint_name"]
-            if cname not in grouped:
-                grouped[cname] = {
-                    "columns": [],
-                    "foreign_table": fk["foreign_table_name"],
-                    "foreign_columns": [],
-                    "constraint_name": cname,
-                }
-            grouped[cname]["columns"].append(fk["column_name"])
-            grouped[cname]["foreign_columns"].append(fk["foreign_column_name"])
-
-        fks = [ForeignKey(**v) for v in grouped.values()]
-
-        # FK cardinality hint: 1:1 when the FK columns are a unique key (or the PK).
-        unique_col_sets = [set(u) for u in unique_sets]
-        if pks:
-            unique_col_sets.append(set(pks))
-        for fk_obj in fks:
-            fk_obj.is_unique = set(fk_obj.columns) in unique_col_sets
+        fks = group_foreign_keys(
+            fks_data,
+            constraint="constraint_name",
+            column="column_name",
+            ref_table="foreign_table_name",
+            ref_column="foreign_column_name",
+        )
+        mark_one_to_one(fks, pks, unique_sets)
 
         # Value lists are read from the expression; a ``NOT VALID`` constraint, whose
         # existing rows were never checked, is left without them (see ``check_enum``).
@@ -571,11 +534,16 @@ class PostgresSession:
     @property
     def connection(self) -> "psycopg.Connection[dict[str, Any]]":
         if self._conn is None:
-            self._conn = psycopg.connect(
-                self.connection_string,
-                row_factory=dict_row,
-                autocommit=False,
-            )
+            try:
+                self._conn = psycopg.connect(
+                    self.connection_string,
+                    row_factory=dict_row,
+                    autocommit=False,
+                )
+            except Exception as err:
+                raise connection_error(
+                    "Failed to connect to PostgreSQL", err, secrets_in(self.connection_string)
+                ) from None
             self._conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         return self._conn
 
@@ -600,13 +568,13 @@ class PostgresSession:
         since_column: Optional[str] = None,
         since_value: Optional[str] = None,
     ) -> int:
-        qualified = f'"{self.schema_name}"."{table}"'
+        qualified = f"{quote_identifier(self.schema_name)}.{quote_identifier(table)}"
         conn = self.connection
         with conn.cursor(row_factory=tuple_row) as cur:
             if since_column and since_value is not None:
                 cur.execute(
                     f'SELECT count(*) FROM {qualified} '  # noqa: S608
-                    f'WHERE "{since_column}" >= %s',
+                    f"WHERE {quote_identifier(since_column)} >= %s",
                     (since_value,),
                 )
             else:
@@ -622,7 +590,7 @@ class PostgresSession:
         since_column: Optional[str] = None,
         since_value: Optional[str] = None,
     ) -> Iterator[dict[str, Any]]:
-        qualified = f'"{self.schema_name}"."{table}"'
+        qualified = f"{quote_identifier(self.schema_name)}.{quote_identifier(table)}"
         cursor_name = f"r2g_{table}"
         conn = self.connection
         with conn.cursor(name=cursor_name, row_factory=dict_row) as cur:
@@ -630,7 +598,7 @@ class PostgresSession:
             if since_column and since_value is not None:
                 cur.execute(
                     f'SELECT * FROM {qualified} '  # noqa: S608
-                    f'WHERE "{since_column}" >= %s',
+                    f"WHERE {quote_identifier(since_column)} >= %s",
                     (since_value,),
                 )
             else:
@@ -650,7 +618,7 @@ class PostgresSession:
         fetching. Returns the number of data rows written (i.e.
         excluding the header).
         """
-        qualified = f'"{self.schema_name}"."{table}"'
+        qualified = f"{quote_identifier(self.schema_name)}.{quote_identifier(table)}"
         header_clause = "CSV HEADER" if header else "CSV"
         copy_sql = f"COPY {qualified} TO STDOUT WITH {header_clause}"  # noqa: S608
         out_path = Path(out_path)
