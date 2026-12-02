@@ -18,8 +18,8 @@ Safety, because the documents come from outside:
   entity-expansion bombs whatever the document's encoding.
 - **No guessed column order.** RDF triples are unordered, so a composite key is read from
   the ordered JSON-array literals (``phys:primaryKey``, ``phys:fromColumnOrder``,
-  ``phys:toColumnOrder``). Several repeated ``phys:fromColumns`` literals with no order
-  literal are an error, not a guess.
+  ``phys:toColumnOrder`` and, for a join table, ``phys:join*ColumnOrder``). Several
+  repeated ``phys:fromColumns`` literals with no order literal are an error, not a guess.
 - **Deterministic.** The same closure yields a byte-identical bundle, and a Turtle closure
   and its RDF/XML equivalent yield the same bundle and the same ``canonicalGraphDigest``
   (blank nodes canonicalized, N-Triples sorted, SHA-256).
@@ -678,7 +678,8 @@ def _build(
             "mappingStyle", "tableName", "schemaName", "fromColumns", "toColumns",
             "fromColumnOrder", "toColumnOrder", "toTableName", "joinTable",
             "joinFromColumns", "joinFromParentColumns", "joinToColumns",
-            "joinToParentColumns",
+            "joinToParentColumns", "joinFromColumnOrder", "joinFromParentColumnOrder",
+            "joinToColumnOrder", "joinToParentColumnOrder", "attributeColumns",
         )
     }
     relationships: list[dict[str, Any]] = []
@@ -772,9 +773,25 @@ def _relationship_mapping(
         for key in (
             "joinFromColumns", "joinFromParentColumns", "joinToColumns", "joinToParentColumns",
         ):
-            columns = _ordered_columns(graph, iri, None, phys[key])
+            # joinFromColumns -> joinFromColumnOrder, like fromColumns -> fromColumnOrder
+            order = phys[key.removesuffix("Columns") + "ColumnOrder"]
+            columns = _ordered_columns(graph, iri, order, phys[key])
             if columns:
                 mapping[key] = columns
+        for child, parent in (
+            ("joinFromColumns", "joinFromParentColumns"),
+            ("joinToColumns", "joinToParentColumns"),
+        ):
+            if child in mapping and parent in mapping and len(mapping[child]) != len(
+                mapping[parent]
+            ):
+                raise OwlImportError(
+                    f"<{iri}>: JOIN_TABLE has {len(mapping[child])} phys:{child} but "
+                    f"{len(mapping[parent])} phys:{parent}"
+                )
+        attributes = _json_list(graph, iri, phys.attributeColumns)
+        if attributes is not None:
+            mapping["attributeColumns"] = attributes
         return mapping
 
     from_table = _single(graph, iri, phys.tableName) or (

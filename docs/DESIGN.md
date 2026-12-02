@@ -279,8 +279,9 @@ back-links as annotation properties**, mirroring `schema_analyzer/owl_export.py`
   - `phys:mappingStyle`, `phys:tableName`, `phys:columnName`, `phys:schemaName`
   - `phys:fromColumns`, `phys:toColumns`, `phys:joinTable`
   - ordered keys, because RDF triples are unordered: `phys:primaryKey` (class),
-    `phys:fromColumnOrder` / `phys:toColumnOrder` (object property), each one JSON-array
-    literal, plus `phys:toTableName` — additive, so readers of the triples above are
+    `phys:fromColumnOrder` / `phys:toColumnOrder` and the four `phys:join*ColumnOrder`
+    (object property), each one JSON-array literal, plus `phys:toTableName` and a join
+    table's `phys:attributeColumns` — additive, so readers of the triples above are
     unaffected
 
 Default IRIs (configurable), parallel to the Arango analyzer:

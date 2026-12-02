@@ -183,8 +183,8 @@ its `owl:versionIRI`, else `""`), `profileVersion` (`"1"`) and `documents`
 - **RDF/XML with a `DOCTYPE` / `ENTITY` declaration is refused** (no XXE, no entity bombs),
   whatever the document's encoding.
 - **Column order is never guessed.** RDF triples are unordered, so a composite key is read
-  from a JSON-array literal; several `phys:fromColumns` values with no `phys:fromColumnOrder`
-  is an error. A single column needs no order literal.
+  from a JSON-array literal; several `phys:fromColumns` (or `phys:joinFromColumns`, …) values
+  with no matching `…Order` literal is an error. A single column needs no order literal.
 - **Deterministic.** The same closure gives a byte-identical bundle; a Turtle closure and its
   RDF/XML equivalent give the same bundle and the same `canonicalGraphDigest` (blank nodes
   canonicalized, sorted N-Triples, SHA-256).
@@ -200,8 +200,9 @@ not change between runs.
 
 *Curated-ontology vocabulary* (`phys:` = `http://arangodb.com/schema/physical#`, overridable
 with `phys_iri=`). The Turtle export writes all of these, so export → import round-trips; each is
-declared an `owl:AnnotationProperty`. The four ordered-key predicates are additive: the
-unordered ones are still written for existing readers such as `arango-ontoextract`.
+declared an `owl:AnnotationProperty`. The ordered-key predicates and `phys:attributeColumns`
+are additive: the unordered ones are still written for existing readers such as
+`arango-ontoextract`.
 
 | Predicate | Subject | Value | Read as |
 |---|---|---|---|
@@ -219,11 +220,16 @@ unordered ones are still written for existing readers such as `arango-ontoextrac
 | `phys:schemaName` | `owl:ObjectProperty` | literal | `schema` |
 | `phys:observedCardinality` | `owl:ObjectProperty` | `"1:1"`, `"1:N"`, `"N:1"`, `"N:M"` | conceptual `cardinality` |
 | `phys:joinTable` | `owl:ObjectProperty` | literal | `joinTable` (JOIN_TABLE) |
-| `phys:joinFromColumns`, `phys:joinFromParentColumns`, `phys:joinToColumns`, `phys:joinToParentColumns` | `owl:ObjectProperty` | one literal per column | the same keys (JOIN_TABLE; single column only) |
+| `phys:joinFromColumnOrder`, `phys:joinFromParentColumnOrder`, `phys:joinToColumnOrder`, `phys:joinToParentColumnOrder` | `owl:ObjectProperty` | JSON array, in order | `joinFromColumns`, `joinFromParentColumns`, `joinToColumns`, `joinToParentColumns` (JOIN_TABLE) |
+| `phys:joinFromColumns`, `phys:joinFromParentColumns`, `phys:joinToColumns`, `phys:joinToParentColumns` | `owl:ObjectProperty` | one literal per column (unordered) | used alone only for a single column |
+| `phys:attributeColumns` | `owl:ObjectProperty` | JSON array | `attributeColumns`: the join table's non-key columns (JOIN_TABLE) |
 
 Conceptual properties take `type` from `rdfs:range` (XSD integer types → `integer`,
 `xsd:decimal` / `double` / `float` → `float`, `xsd:boolean` → `boolean`, anything else →
 `string`) and `unique` from `owl:FunctionalProperty` + `owl:InverseFunctionalProperty`.
+An N:M relationship's own properties (a join table's non-key columns) come back as
+`attributeColumns` in the physical mapping only: OWL has no place for their conceptual
+types, so the imported relationship's `properties` is empty.
 
 Sources: `postgresql`, `mysql`, `sqlserver`, `snowflake`, `duckdb`, `sqlite`, `databricks`, `csv`,
 plus two **data-catalog** sources (see `docs/DESIGN.md` §9.3.1): `dbt` (a dbt

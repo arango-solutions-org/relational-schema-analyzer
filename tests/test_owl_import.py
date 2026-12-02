@@ -184,6 +184,51 @@ class TestRoundTrip:
                     "joinToColumns", "joinToParentColumns"):
             assert i_rel[key] == o_rel[key], key
 
+    @pytest.mark.parametrize("serialization", ["turtle", "rdfxml"])
+    def test_composite_key_join_table_and_its_attributes_round_trip(
+        self, tmp_path, serialization
+    ):
+        # Two-column keys on both sides, each in an order that is not sorted order, and a
+        # non-key column (the link's own attribute). Before the join-column order literals
+        # the importer refused this, even from RSA's own export.
+        student = Table(
+            name="STUDENT",
+            columns=[_col("SCHOOL", "varchar", pk=True), _col("SID", pk=True)],
+            primary_key=["SCHOOL", "SID"],
+        )
+        course = Table(
+            name="COURSE",
+            columns=[_col("DEPT", "varchar", pk=True), _col("CNO", pk=True)],
+            primary_key=["DEPT", "CNO"],
+        )
+        enrolment = Table(
+            name="ENROLMENT",
+            columns=[_col("S_SCHOOL", "varchar", pk=True), _col("S_ID", pk=True),
+                     _col("C_DEPT", "varchar", pk=True), _col("C_NO", pk=True),
+                     _col("GRADE", "varchar")],
+            primary_key=["S_SCHOOL", "S_ID", "C_DEPT", "C_NO"],
+            foreign_keys=[
+                ForeignKey(columns=["S_SCHOOL", "S_ID"], foreign_table="STUDENT",
+                           foreign_columns=["SCHOOL", "SID"]),
+                ForeignKey(columns=["C_DEPT", "C_NO"], foreign_table="COURSE",
+                           foreign_columns=["DEPT", "CNO"]),
+            ],
+        )
+        schema = PhysicalSchema(tables={t.name: t for t in (student, course, enrolment)})
+        original = RelationalSchemaAnalyzer().analyze(schema).to_bundle()
+        path = _write(tmp_path, "j.ttl", export_owl_turtle(original))
+        if serialization == "rdfxml":
+            path = _to_rdfxml(path, tmp_path / "j.owl")
+        imported = import_owl_bundle(path).to_bundle()["physicalMapping"]["relationships"]
+        (rtype, o_rel), = original["physicalMapping"]["relationships"].items()
+        i_rel = imported[rtype]
+        assert i_rel["joinFromColumns"] == ["S_SCHOOL", "S_ID"]
+        assert i_rel["joinFromParentColumns"] == ["SCHOOL", "SID"]
+        for key in ("style", "joinTable", "joinFromColumns", "joinFromParentColumns",
+                    "joinToColumns", "joinToParentColumns", "attributeColumns"):
+            assert i_rel[key] == o_rel[key], key
+        assert o_rel["attributeColumns"] == ["GRADE"]
+
     def test_same_input_gives_byte_identical_bundle(self, analysis, tmp_path):
         ttl = _write(tmp_path, "crm.ttl", export_owl_turtle(analysis))
         first, second = import_owl_bundle(ttl), import_owl_bundle(str(ttl))
@@ -293,6 +338,25 @@ class TestCuratedRules:
   phys:fromColumns "ACCT_REGION" , "ACCT_NO" ; phys:toColumns "REGION" , "ACCOUNT_NO" .
 """))
         with pytest.raises(OwlImportError, match=r"placedBy.*unordered"):
+            import_owl_bundle(ttl)
+
+    def test_multi_column_join_without_order_is_refused(self, tmp_path):
+        ttl = _write(tmp_path, "j.ttl", _crm(_ACCOUNT_AND_ORDER + """
+:sharedWith a owl:ObjectProperty ; rdfs:domain :Order ; rdfs:range :Account ;
+  phys:mappingStyle "JOIN_TABLE" ; phys:joinTable "ORDER_ACCOUNTS" ;
+  phys:joinFromColumns "O_REGION" , "O_NO" .
+"""))
+        with pytest.raises(OwlImportError, match=r"sharedWith.*joinFromColumns.*unordered"):
+            import_owl_bundle(ttl)
+
+    def test_join_child_and_parent_columns_must_pair_up(self, tmp_path):
+        ttl = _write(tmp_path, "j.ttl", _crm(_ACCOUNT_AND_ORDER + """
+:sharedWith a owl:ObjectProperty ; rdfs:domain :Order ; rdfs:range :Account ;
+  phys:mappingStyle "JOIN_TABLE" ; phys:joinTable "ORDER_ACCOUNTS" ;
+  phys:joinToColumnOrder "[\\"A_REGION\\",\\"A_NO\\"]" ;
+  phys:joinToParentColumnOrder "[\\"ACCOUNT_ID\\"]" .
+"""))
+        with pytest.raises(OwlImportError, match=r"2 phys:joinToColumns but 1"):
             import_owl_bundle(ttl)
 
     def test_single_repeated_column_is_fine_and_to_table_falls_back(self, tmp_path):

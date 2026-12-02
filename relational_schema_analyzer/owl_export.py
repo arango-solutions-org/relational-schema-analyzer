@@ -15,8 +15,9 @@ Emitted:
 - ``owl:ObjectProperty`` per relationship (``rdfs:domain`` / ``rdfs:range``,
   ``owl:inverseOf``), with functional / inverse-functional from cardinality
 - ``phys:*`` annotations pointing back to the source table / column / FK / join table,
-  including the ordered-key annotations ``phys:primaryKey``, ``phys:fromColumnOrder`` and
-  ``phys:toColumnOrder`` (one JSON-array literal each) plus ``phys:toTableName``, so that
+  including the ordered-key annotations ``phys:primaryKey``, ``phys:fromColumnOrder``,
+  ``phys:toColumnOrder`` and the four ``phys:join*ColumnOrder`` (one JSON-array literal
+  each), ``phys:attributeColumns`` and ``phys:toTableName``, so that
   :func:`relational_schema_analyzer.owl_import.import_owl_bundle` can read the physical
   mapping back exactly (README "Curated-ontology vocabulary" lists every predicate)
 
@@ -68,6 +69,12 @@ _PHYS_ANNOTATION_PROPERTIES = (
     "fromColumnOrder",
     "toColumnOrder",
     "toTableName",
+    "joinFromColumnOrder",
+    "joinFromParentColumnOrder",
+    "joinToColumnOrder",
+    "joinToParentColumnOrder",
+    # A join table's non-key columns (an N:M link's own attributes), one JSON-array literal.
+    "attributeColumns",
 )
 
 
@@ -285,7 +292,15 @@ def _object_property_node(r: dict[str, Any], mapping: Any) -> _Node:
         ):
             if isinstance(mapping.get(key), list):
                 node.statements.append((f"phys:{key}", [str(c) for c in mapping[key]]))
-        for key, phys in (("fromColumns", "fromColumnOrder"), ("toColumns", "toColumnOrder")):
+        for key, phys in (
+            ("fromColumns", "fromColumnOrder"),
+            ("toColumns", "toColumnOrder"),
+            ("joinFromColumns", "joinFromColumnOrder"),
+            ("joinFromParentColumns", "joinFromParentColumnOrder"),
+            ("joinToColumns", "joinToColumnOrder"),
+            ("joinToParentColumns", "joinToParentColumnOrder"),
+            ("attributeColumns", "attributeColumns"),
+        ):
             value = mapping.get(key)
             if isinstance(value, list) and value:
                 node.literal(f"phys:{phys}", _json_array_literal(value))
