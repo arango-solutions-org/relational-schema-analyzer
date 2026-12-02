@@ -14,7 +14,12 @@ Emitted:
   ``owl:InverseFunctionalProperty``
 - ``owl:ObjectProperty`` per relationship (``rdfs:domain`` / ``rdfs:range``,
   ``owl:inverseOf``), with functional / inverse-functional from cardinality
-- ``phys:*`` annotations pointing back to the source table / column / FK / join table
+- ``phys:*`` annotations pointing back to the source table / column / FK / join table,
+  including the ordered-key annotations ``phys:primaryKey``, ``phys:fromColumnOrder``,
+  ``phys:toColumnOrder`` and the four ``phys:join*ColumnOrder`` (one JSON-array literal
+  each), ``phys:attributeColumns`` and ``phys:toTableName``, so that
+  :func:`relational_schema_analyzer.owl_import.import_owl_bundle` can read the physical
+  mapping back exactly (README "Curated-ontology vocabulary" lists every predicate)
 
 Default IRIs keep the ``arangodb.com`` host (DESIGN §9.4) for ecosystem parity; both
 are overridable via the ``base_iri`` / ``phys_iri`` arguments (CLI ``--iri-base`` /
@@ -23,6 +28,7 @@ are overridable via the ``base_iri`` / ``phys_iri`` arguments (CLI ``--iri-base`
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -54,7 +60,27 @@ _PHYS_ANNOTATION_PROPERTIES = (
     "joinFromParentColumns",
     "joinToColumns",
     "joinToParentColumns",
+    "observedCardinality",
+    # Ordered-key vocabulary (read back by ``owl_import.import_owl_bundle``). RDF triples
+    # are unordered, so the repeated ``fromColumns`` / ``toColumns`` literals above cannot
+    # say which column of a composite key comes first; these carry the order as one
+    # JSON-array literal each. Additive: every triple a consumer already reads is kept.
+    "primaryKey",
+    "fromColumnOrder",
+    "toColumnOrder",
+    "toTableName",
+    "joinFromColumnOrder",
+    "joinFromParentColumnOrder",
+    "joinToColumnOrder",
+    "joinToParentColumnOrder",
+    # A join table's non-key columns (an N:M link's own attributes), one JSON-array literal.
+    "attributeColumns",
 )
+
+
+def _json_array_literal(values: list[Any]) -> str:
+    """One JSON array of strings, compact, for the ordered ``phys:*`` annotations."""
+    return json.dumps([str(v) for v in values], ensure_ascii=False, separators=(",", ":"))
 
 
 def _ttl_escape(s: str) -> str:
@@ -188,6 +214,9 @@ def _owl_model(data: dict[str, Any]) -> tuple[list[tuple[_Node, list[_Node]]], l
             node.literal("phys:mappingStyle", mapping.get("style"))
             node.literal("phys:tableName", mapping.get("tableName"))
             node.literal("phys:schemaName", mapping.get("schema"))
+            primary_key = mapping.get("primaryKey")
+            if isinstance(primary_key, list) and primary_key:
+                node.literal("phys:primaryKey", _json_array_literal(primary_key))
         pm_props = mapping.get("properties") if isinstance(mapping, dict) else {}
         table_name = mapping.get("tableName") if isinstance(mapping, dict) else None
         props = [
@@ -251,6 +280,7 @@ def _object_property_node(r: dict[str, Any], mapping: Any) -> _Node:
         node.literal("phys:mappingStyle", mapping.get("style"))
         node.literal("phys:joinTable", mapping.get("joinTable"))
         node.literal("phys:tableName", mapping.get("fromTable"))
+        node.literal("phys:toTableName", mapping.get("toTable"))
         node.literal("phys:schemaName", mapping.get("schema"))
         for key in (
             "fromColumns",
@@ -262,6 +292,18 @@ def _object_property_node(r: dict[str, Any], mapping: Any) -> _Node:
         ):
             if isinstance(mapping.get(key), list):
                 node.statements.append((f"phys:{key}", [str(c) for c in mapping[key]]))
+        for key, phys in (
+            ("fromColumns", "fromColumnOrder"),
+            ("toColumns", "toColumnOrder"),
+            ("joinFromColumns", "joinFromColumnOrder"),
+            ("joinFromParentColumns", "joinFromParentColumnOrder"),
+            ("joinToColumns", "joinToColumnOrder"),
+            ("joinToParentColumns", "joinToParentColumnOrder"),
+            ("attributeColumns", "attributeColumns"),
+        ):
+            value = mapping.get(key)
+            if isinstance(value, list) and value:
+                node.literal(f"phys:{phys}", _json_array_literal(value))
     return node
 
 
