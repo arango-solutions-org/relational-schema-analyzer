@@ -27,7 +27,7 @@ It reads PostgreSQL, MySQL, SQL Server, Snowflake, DuckDB, SQLite, Databricks an
 
 ## Extracting one: a small example, three ways
 
-Here is a four-table shop: `customers`, `products`, `orders` and `order_items`. Everything below was run with RSA 0.16.1 installed from PyPI.
+Here is a four-table shop: `customers`, `products`, `orders` and `order_items`. Everything below was run with RSA 0.16.2 installed from PyPI.
 
 The first run uses CSV files, the worst case. A CSV file has headers and rows, and declares no keys or constraints.
 
@@ -142,8 +142,8 @@ The first run has nothing to compare with, so its valid time is the moment it lo
 
 ```json
 "physicalSchemaFingerprint": "sha256-e369c83a…",
-"transactionTime": "2026-12-02T01:23:19.337887+00:00",
-"validTime": { "from": "2026-12-02T01:23:17.224974+00:00" },
+"transactionTime": "2026-12-02T02:54:51.432619+00:00",
+"validTime": { "from": "2026-12-02T02:54:49.308330+00:00" },
 "validTimeSource": "fingerprint-continuity",
 "predecessorFingerprint": "sha256-e369c83a…"
 ```
@@ -152,8 +152,8 @@ It found the same fingerprint, so it carried the first run's date forward and sa
 
 ```json
 "physicalSchemaFingerprint": "sha256-bbe23fdf…",
-"transactionTime": "2026-12-02T01:23:21.492176+00:00",
-"validTime": { "from": "2026-12-02T01:23:21.492176+00:00" },
+"transactionTime": "2026-12-02T02:54:53.566120+00:00",
+"validTime": { "from": "2026-12-02T02:54:53.566120+00:00" },
 "validTimeSource": "observed",
 "predecessorFingerprint": "sha256-e369c83a…"
 ```
