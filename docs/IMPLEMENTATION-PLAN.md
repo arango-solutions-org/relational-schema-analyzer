@@ -809,6 +809,31 @@ projection — the whole core (Phases 0–5) landed together in the first releas
     and Turtle and R2RML are byte-identical. arango-schema-analyzer has the same fix
     (its PR #79). Open PR #49 (OWL import) needs one test updated when it rebases.
 
+- **v0.17.0** — **a curated ontology can be read back into the bundle.** A minor version
+  because it adds public API and the OWL export writes new triples. The analysis bundle,
+  and so every schema fingerprint, is unchanged.
+  - *OWL import* (PR #49). `import_owl_bundle(root_path, *, local_imports=(), phys_iri=…)`
+    reads a hand-curated ontology with `phys:` back-links (Turtle or RDF/XML) into the
+    ordinary `{conceptualSchema, physicalMapping, metadata}` bundle, with each element's
+    IRI as `term`, and returns it with provenance: a `canonicalGraphDigest` that is the
+    same for Turtle and its RDF/XML equivalent, the root ontology IRI and version, and each
+    document's SHA-256. It reads local files only (every `owl:imports` must be a supplied
+    document), refuses RDF/XML with a DOCTYPE in any encoding, never guesses the order of a
+    multi-column key, and gives a byte-identical bundle for the same input. Exported as
+    `import_owl_bundle`, `OwlImportResult` and `OwlImportError`. r2g's curated-ontology
+    import (r2g-arango#106) calls it; r2g must widen its RSA range to `<0.18.0` to get it
+    (r2g-arango#150).
+  - *OWL export writes what the import needs.* Ordered keys as one JSON-array literal each
+    (`phys:primaryKey`; `phys:fromColumnOrder` / `phys:toColumnOrder`; the four
+    `phys:join*ColumnOrder`), `phys:toTableName`, and a join table's non-key columns as
+    `phys:attributeColumns`, in both Turtle and JSON-LD. Additive: every triple a reader
+    such as arango-ontoextract already uses is still written. Export → import round-trips
+    composite keys, composite-key join tables and link attributes.
+  - *`VIEW` entity mappings.* `phys:mappingStyle "VIEW"` reads as a `VIEW` entity, and the
+    tool-contract response schema accepts it. The analyzer itself still emits `TABLE`.
+  - Docs: the Medium article, one-pager, LinkedIn post and diagram spec (PRs #99, #100).
+  Verified: pytest 1573 passed, 37 skipped; ruff clean; mypy clean.
+
 - **v0.16.2** — **Ossie files read as current tools write them, and camelCase names
   matched.** A patch release: every change adds a finding or fixes one, and no output
   changes shape. Some scores change (below).
@@ -866,7 +891,8 @@ Planned next:
   `mcp.server.fastmcp` in favour of a new `MCPServer` API (FastMCP moved to its own package).
   `mcp_server.py` targets the 1.x FastMCP API. Porting it is a contained piece of work; until
   then the pin is what keeps the extra installable.
-- **v0.17.0 (target; was v0.16.0 until the credential-masking release took that one, v0.15.0
+- **v0.18.0 (target; was v0.17.0 until the OWL import release took that one, v0.16.0 until
+  the credential-masking release took that one, v0.15.0
   until the probe and JSON-LD release took that one, v0.14.0
   until the key-overlay release took that one, v0.13.0 until the audit-fix release took that one, v0.12.0 until the SQLite release took that one, v0.10.0 and v0.11.0
   until the singularizer releases took those numbers, v0.9.0 until key discovery took that one, and v0.8.0 before bitemporal stamping
