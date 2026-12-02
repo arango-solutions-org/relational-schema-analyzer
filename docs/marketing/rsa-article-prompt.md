@@ -71,7 +71,7 @@ If anything here no longer matches the code, trust the code and tell me what cha
 
 ## Facts you will probably need (verify each one)
 
-- PyPI `relational-schema-analyzer`, version 0.16.1 in `pyproject.toml`, Apache 2.0,
+- PyPI `relational-schema-analyzer`, version 0.16.2 in `pyproject.toml`, Apache 2.0,
   Python package `relational_schema_analyzer`.
 - Sources: PostgreSQL, MySQL, SQL Server, Snowflake, DuckDB, SQLite, Databricks, CSV, plus dbt
   manifests and OSI files as catalog sources.
