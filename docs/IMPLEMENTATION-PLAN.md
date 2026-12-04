@@ -809,6 +809,22 @@ projection — the whole core (Phases 0–5) landed together in the first releas
     and Turtle and R2RML are byte-identical. arango-schema-analyzer has the same fix
     (its PR #79). Open PR #49 (OWL import) needs one test updated when it rebases.
 
+- **v0.18.0** — **DuckDB and Databricks rows can be read.** A minor version because it adds
+  public API. The analysis bundle, and so every schema fingerprint, is unchanged. This
+  release takes the 0.18.0 number; the BigQuery target listed under "Planned next" moves
+  to 0.19.0.
+  - *Bulk-read sessions for the last two databases* (PR #101). `DuckDbConnector` and
+    `DatabricksConnector` now have `open_session`, so `supports_bulk_read` is true for
+    every connector except the two data catalogs (dbt, OSI). `DuckDbSession` opens the
+    file read-only and holds one transaction, so a session reads one snapshot.
+    `DatabricksSession` reads each table's latest committed version: Databricks SQL has no
+    read transaction across statements, and the docstring says so. Both quote table and
+    column names and bind the `since` value. Callers that sample rows, such as
+    arango-ontoextract's grounded naming (FR-9.19), got names and types only from these
+    two sources before; checked end to end on a DuckDB file, where AOE now samples rows
+    and recognises standard codes from them.
+  Verified: pytest 1584 passed, 70 skipped; ruff clean; mypy clean.
+
 - **v0.17.0** — **a curated ontology can be read back into the bundle.** A minor version
   because it adds public API and the OWL export writes new triples. The analysis bundle,
   and so every schema fingerprint, is unchanged.
