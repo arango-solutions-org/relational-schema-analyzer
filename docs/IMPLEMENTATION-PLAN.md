@@ -907,7 +907,8 @@ Planned next:
   `mcp.server.fastmcp` in favour of a new `MCPServer` API (FastMCP moved to its own package).
   `mcp_server.py` targets the 1.x FastMCP API. Porting it is a contained piece of work; until
   then the pin is what keeps the extra installable.
-- **v0.18.0 (target; was v0.17.0 until the OWL import release took that one, v0.16.0 until
+- **v0.19.0 (target; was v0.18.0 until the DuckDB and Databricks sessions release took that
+  one, v0.17.0 until the OWL import release took that one, v0.16.0 until
   the credential-masking release took that one, v0.15.0
   until the probe and JSON-LD release took that one, v0.14.0
   until the key-overlay release took that one, v0.13.0 until the audit-fix release took that one, v0.12.0 until the SQLite release took that one, v0.10.0 and v0.11.0
