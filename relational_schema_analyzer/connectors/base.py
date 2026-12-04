@@ -62,14 +62,14 @@ def expand_env_vars(connection_string: str) -> str:
 class SourceConnector(Protocol):
     """What *every* source can do: describe itself.
 
-    Deliberately narrow. Four of the nine connectors cannot read rows at all, and
-    two of those four never will: a dbt ``manifest.json`` and an OSI ``*.osi.yaml``
-    are **data catalogs** (DESIGN §9.3.1 — "read-only", "no live system"). They say
+    Deliberately narrow. Two connectors cannot read rows and never will: a dbt
+    ``manifest.json`` and an OSI ``*.osi.yaml`` are **data catalogs** (DESIGN §9.3.1 — "read-only", "no live system"). They say
     a table called ``customers`` exists with these columns and this primary key;
     they contain no customer rows. There is nothing for them to stream.
 
     Promising bulk reads here made :func:`create_source_connector` return a type
-    that lies about four of its nine results: a caller would read the declaration,
+    that lied about the sources that cannot stream (four of nine when this was
+    written, before DuckDB and Databricks gained sessions): a caller would read the declaration,
     call ``open_session``, and get :class:`AttributeError` — with their own type
     checker having approved the call, because this said it was safe.
 
@@ -88,9 +88,9 @@ class SourceConnector(Protocol):
 class BulkReadableSource(SourceConnector, Protocol):
     """A source that holds rows and can stream them, not merely describe them.
 
-    Satisfied today by Postgres, MySQL, SQL Server, Snowflake, SQLite and CSV. DuckDB
-    and Databricks are real databases that *could* satisfy it and do not yet — a gap,
-    unlike the catalog sources, for which the question does not arise.
+    Satisfied by Postgres, MySQL, SQL Server, Snowflake, SQLite, DuckDB, Databricks
+    and CSV: every connector except the two catalog sources (dbt, OSI), for which the
+    question does not arise.
 
     Ask with :func:`supports_bulk_read` rather than ``hasattr``: it narrows the type
     for the checker, so the branch that streams is verified rather than hoped for.

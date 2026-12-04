@@ -1,4 +1,4 @@
-"""Databricks (Unity Catalog) source connector — introspection only.
+"""Databricks (Unity Catalog) source connector: introspection and bulk reads.
 
 Databricks Unity Catalog exposes the standard ANSI ``information_schema``
 (``tables`` / ``columns`` with a ``comment`` column, ``table_constraints`` /
@@ -23,12 +23,19 @@ Connection string (SQLAlchemy-ish; token as the password, http_path as the path)
 There is no in-process emulator for Databricks (the driver speaks to a live SQL
 warehouse), so the assembly is covered by mock-cursor tests; a live workspace is
 opt-in via ``RSA_DATABRICKS_DSN``.
+
+:meth:`DatabricksConnector.open_session` reads rows (:class:`DatabricksSession`).
+Databricks SQL has no read transaction that spans statements, so unlike the
+Postgres, SQLite and DuckDB sessions, each query reads the table's latest committed
+version: two tables read in one session are not guaranteed to come from one moment.
 """
 
 from __future__ import annotations
 
+import csv
 import re
-from typing import Any, Optional
+from pathlib import Path
+from typing import Any, Iterator, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
 from ..bitemporal import CATALOG
@@ -101,6 +108,15 @@ class DatabricksConnector:
         self.catalog = parts["catalog"]
         self.schema_name = (
             parts["schema"] if schema_name in _DEFAULT_SCHEMA_SENTINELS else schema_name
+        )
+
+    def open_session(self) -> "DatabricksSession":
+        """A bulk-read session over this catalog and schema (:class:`DatabricksSession`)."""
+        return DatabricksSession(
+            self._connect_params,
+            catalog=self.catalog,
+            schema_name=self.schema_name,
+            connection_string=self.connection_string,
         )
 
     def get_schema(self) -> Schema:
@@ -267,3 +283,148 @@ class DatabricksConnector:
             rc = []
 
         return fold_constraints(tc, kcu, rc, enforced=False)
+
+
+def quote_identifier(name: str) -> str:
+    """A Databricks identifier in backticks, with any embedded backtick doubled."""
+    return "`" + name.replace("`", "``") + "`"
+
+
+class DatabricksSession:
+    """Bulk-read session for :class:`DatabricksConnector`.
+
+    Connects on first use and keeps one connection until :meth:`close`. Each query
+    reads the latest committed version of its table (Databricks SQL has no read
+    transaction across statements), so this session does not promise one snapshot
+    across tables. Catalog and schema must be plain identifiers, as for
+    introspection; table and column names are quoted, never trusted, and the
+    ``since`` value is bound as a named parameter.
+    """
+
+    def __init__(
+        self,
+        connect_params: dict[str, Any],
+        *,
+        catalog: str,
+        schema_name: str,
+        connection_string: str = "",
+    ) -> None:
+        self._connect_params = dict(connect_params)
+        self.catalog = _safe_identifier(catalog, "catalog")
+        self.schema_name = _safe_identifier(schema_name, "schema")
+        self._connection_string = connection_string
+        self._conn: Any = None
+
+    @property
+    def connection(self) -> Any:
+        if self._conn is None:
+            dbsql = _load_databricks()
+            try:
+                self._conn = dbsql.connect(
+                    catalog=self.catalog, schema=self.schema_name, **self._connect_params
+                )
+            except Exception as err:
+                raise connection_error(
+                    "Failed to connect to Databricks",
+                    err,
+                    secrets_in(self._connect_params, self._connection_string),
+                ) from None
+        return self._conn
+
+    def close(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._conn = None
+
+    def __enter__(self) -> "DatabricksSession":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+    def _select(
+        self, what: str, table: str, since_column: Optional[str], since_value: Optional[str]
+    ) -> tuple[str, dict[str, Any]]:
+        target = ".".join(quote_identifier(n) for n in (self.catalog, self.schema_name, table))
+        sql = f"SELECT {what} FROM {target}"  # noqa: S608
+        if since_column and since_value is not None:
+            return f"{sql} WHERE {quote_identifier(since_column)} >= :since", {
+                "since": since_value
+            }
+        return sql, {}
+
+    def _execute(self, sql: str, params: dict[str, Any]) -> Any:
+        cur = self.connection.cursor()
+        if params:
+            cur.execute(sql, params)
+        else:
+            cur.execute(sql)
+        return cur
+
+    def count_rows(
+        self,
+        table: str,
+        *,
+        since_column: Optional[str] = None,
+        since_value: Optional[str] = None,
+    ) -> int:
+        sql, params = self._select("count(*)", table, since_column, since_value)
+        cur = self._execute(sql, params)
+        try:
+            row = cur.fetchone()
+        finally:
+            cur.close()
+        return int(row[0]) if row else 0
+
+    def stream_rows(
+        self,
+        table: str,
+        *,
+        batch_size: int = 10_000,
+        since_column: Optional[str] = None,
+        since_value: Optional[str] = None,
+    ) -> Iterator[dict[str, Any]]:
+        sql, params = self._select("*", table, since_column, since_value)
+        cur = self._execute(sql, params)
+        try:
+            names = [d[0] for d in cur.description or []]
+            while True:
+                rows = cur.fetchmany(max(1, batch_size))
+                if not rows:
+                    return
+                for row in rows:
+                    yield dict(zip(names, row))
+        finally:
+            cur.close()
+
+    def dump_table_to_csv(
+        self,
+        table: str,
+        out_path: Path,
+        *,
+        header: bool = True,
+    ) -> int:
+        """Write *table* as CSV (empty string for NULL); return the data-row count."""
+        out_path = Path(out_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        sql, _ = self._select("*", table, None, None)
+        cur = self._execute(sql, {})
+        total = 0
+        try:
+            with out_path.open("w", encoding="utf-8", newline="") as f:
+                writer = csv.writer(f, lineterminator="\n")
+                if header:
+                    writer.writerow([d[0] for d in cur.description or []])
+                while True:
+                    rows = cur.fetchmany(10_000)
+                    if not rows:
+                        break
+                    for row in rows:
+                        writer.writerow(["" if v is None else v for v in row])
+                        total += 1
+        finally:
+            cur.close()
+        return total

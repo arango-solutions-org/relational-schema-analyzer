@@ -1,4 +1,4 @@
-"""DuckDB source connector (introspection only).
+"""DuckDB source connector: introspection and bulk reads.
 
 DuckDB is an embeddable, server-less analytical database with a standard
 ``information_schema``. That makes it a lightweight, always-on engine for testing
@@ -9,12 +9,18 @@ used by the other RDBMS connectors.
 ``connection_string`` is a path to a ``.duckdb`` file. Introspection opens the file
 read-only. Comments live in DuckDB's ``duckdb_tables()`` / ``duckdb_columns()``
 catalog functions rather than ``information_schema``, so both are consulted.
+
+:meth:`DuckDbConnector.open_session` reads rows (:class:`DuckDbSession`), so callers
+that need values, such as a caller sampling rows to name columns, can use DuckDB like
+any other database. The session opens the file read-only and holds one transaction,
+so every table it reads comes from the same snapshot.
 """
 
 from __future__ import annotations
 
+import csv
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 from ..log import get_logger
 from ..redact import connection_error, secrets_in
@@ -47,6 +53,10 @@ class DuckDbConnector:
             "main" if schema_name in _DEFAULT_SCHEMA_SENTINELS else schema_name
         )
         self.database = Path(connection_string).stem or connection_string
+
+    def open_session(self) -> "DuckDbSession":
+        """A read-only bulk-read session over the file (:class:`DuckDbSession`)."""
+        return DuckDbSession(self.connection_string, self.schema_name)
 
     def get_schema(self) -> Schema:
         duckdb = _load_duckdb()
@@ -195,3 +205,117 @@ class DuckDbConnector:
             rc = []
 
         return fold_constraints(tc, kcu, rc)
+
+
+def quote_identifier(name: str) -> str:
+    """A DuckDB identifier in double quotes, with any embedded quote doubled."""
+    return '"' + name.replace('"', '""') + '"'
+
+
+class DuckDbSession:
+    """Bulk-read session for :class:`DuckDbConnector`.
+
+    Opens the file read-only on first use and holds one transaction until
+    :meth:`close`, so every table read in the session sees the same snapshot. Table
+    and column names are quoted, never trusted, and the ``since`` value is bound as a
+    parameter. One connection serves the session, so finish (or abandon) one
+    :meth:`stream_rows` before starting the next query, as with any single cursor.
+    """
+
+    def __init__(self, connection_string: str, schema_name: str = "main") -> None:
+        self.connection_string = connection_string
+        self.schema_name = schema_name
+        self._conn: Any = None
+
+    @property
+    def connection(self) -> Any:
+        if self._conn is None:
+            duckdb = _load_duckdb()
+            try:
+                conn = duckdb.connect(self.connection_string, read_only=True)
+            except Exception as err:
+                raise connection_error(
+                    "Failed to open DuckDB database", err, secrets_in(self.connection_string)
+                ) from None
+            conn.execute("BEGIN TRANSACTION")
+            self._conn = conn
+        return self._conn
+
+    def close(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._conn = None
+
+    def __enter__(self) -> "DuckDbSession":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+    def _select(
+        self, what: str, table: str, since_column: Optional[str], since_value: Optional[str]
+    ) -> tuple[str, list[Any]]:
+        target = f"{quote_identifier(self.schema_name)}.{quote_identifier(table)}"
+        sql = f"SELECT {what} FROM {target}"  # noqa: S608
+        if since_column and since_value is not None:
+            return f"{sql} WHERE {quote_identifier(since_column)} >= ?", [since_value]
+        return sql, []
+
+    def count_rows(
+        self,
+        table: str,
+        *,
+        since_column: Optional[str] = None,
+        since_value: Optional[str] = None,
+    ) -> int:
+        sql, params = self._select("count(*)", table, since_column, since_value)
+        row = self.connection.execute(sql, params).fetchone()
+        return int(row[0]) if row else 0
+
+    def stream_rows(
+        self,
+        table: str,
+        *,
+        batch_size: int = 10_000,
+        since_column: Optional[str] = None,
+        since_value: Optional[str] = None,
+    ) -> Iterator[dict[str, Any]]:
+        sql, params = self._select("*", table, since_column, since_value)
+        result = self.connection.execute(sql, params)
+        names = [d[0] for d in result.description or []]
+        while True:
+            rows = result.fetchmany(max(1, batch_size))
+            if not rows:
+                return
+            for row in rows:
+                yield dict(zip(names, row))
+
+    def dump_table_to_csv(
+        self,
+        table: str,
+        out_path: Path,
+        *,
+        header: bool = True,
+    ) -> int:
+        """Write *table* as CSV (empty string for NULL); return the data-row count."""
+        out_path = Path(out_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        sql, _ = self._select("*", table, None, None)
+        result = self.connection.execute(sql)
+        names = [d[0] for d in result.description or []]
+        total = 0
+        with out_path.open("w", encoding="utf-8", newline="") as f:
+            writer = csv.writer(f, lineterminator="\n")
+            if header:
+                writer.writerow(names)
+            while True:
+                rows = result.fetchmany(10_000)
+                if not rows:
+                    break
+                for row in rows:
+                    writer.writerow(["" if v is None else v for v in row])
+                    total += 1
+        return total

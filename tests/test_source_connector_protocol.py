@@ -23,19 +23,19 @@ from relational_schema_analyzer.connectors.base import (
 )
 
 #: Every connector, and whether its rows can be read at all.
-#: ``False`` for a data catalog is correct and permanent; ``False`` for a real
-#: database is the open gap.
+#: ``False`` for a data catalog is correct and permanent; every real database
+#: streams.
 CONNECTORS: dict[str, tuple[str, bool]] = {
     "postgres": ("relational_schema_analyzer.connectors.postgres:PostgresConnector", True),
     "mysql": ("relational_schema_analyzer.connectors.mysql:MySQLConnector", True),
     "mssql": ("relational_schema_analyzer.connectors.mssql:SQLServerConnector", True),
     "snowflake": ("relational_schema_analyzer.connectors.snowflake:SnowflakeConnector", True),
     "csv": ("relational_schema_analyzer.connectors.csv_source:CsvConnector", True),
-    # Real databases, no session yet.
-    "duckdb": ("relational_schema_analyzer.connectors.duckdb_source:DuckDbConnector", False),
+    "sqlite": ("relational_schema_analyzer.connectors.sqlite_source:SqliteConnector", True),
+    "duckdb": ("relational_schema_analyzer.connectors.duckdb_source:DuckDbConnector", True),
     "databricks": (
         "relational_schema_analyzer.connectors.databricks_source:DatabricksConnector",
-        False,
+        True,
     ),
     # Data catalogs: no rows exist to stream.
     "dbt": ("relational_schema_analyzer.connectors.dbt_manifest:DbtManifestConnector", False),

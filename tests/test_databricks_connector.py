@@ -298,3 +298,99 @@ class TestUnenforcedConstraints:
 
         result = infer_baseline(databricks_shop)
         assert "unenforced_foreign_keys" in result["detectedPatterns"]
+
+
+# ---------------------------------------------------------------------------
+# Bulk reads (DatabricksSession), against a recording fake driver
+# ---------------------------------------------------------------------------
+
+
+class _RowCursor:
+    def __init__(self, log, rows, columns):
+        self._log, self._rows, self._columns = log, list(rows), columns
+        self.description = None
+
+    def execute(self, sql, params=None):
+        self._log.append((sql, params))
+        if sql.startswith("SELECT count(*)"):
+            self.description = [("count(1)",)]
+            self._pending = [(len(self._rows),)]
+        else:
+            self.description = [(c,) for c in self._columns]
+            self._pending = list(self._rows)
+
+    def fetchone(self):
+        return self._pending[0] if self._pending else None
+
+    def fetchmany(self, n):
+        out, self._pending = self._pending[:n], self._pending[n:]
+        return out
+
+    def close(self):
+        pass
+
+
+def _session_with(monkeypatch, rows, columns):
+
+    log: list = []
+    connected: list = []
+
+    class _Conn:
+        def cursor(self):
+            return _RowCursor(log, rows, columns)
+
+        def close(self):
+            pass
+
+    sql_mod = types.ModuleType("databricks.sql")
+    sql_mod.connect = lambda **k: connected.append(k) or _Conn()  # type: ignore[attr-defined]
+    dbx = types.ModuleType("databricks")
+    dbx.sql = sql_mod  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "databricks", dbx)
+    monkeypatch.setitem(sys.modules, "databricks.sql", sql_mod)
+    connector = DatabricksConnector(
+        "databricks://:tok@host/sql/1.0/warehouses/x?catalog=main&schema=sales"
+    )
+    return connector.open_session(), log, connected
+
+
+def test_databricks_can_be_bulk_read(monkeypatch):
+    from relational_schema_analyzer.connectors.base import supports_bulk_read
+
+    assert supports_bulk_read(
+        DatabricksConnector("databricks://:tok@host/sql/1.0/warehouses/x")
+    )
+    session, log, connected = _session_with(
+        monkeypatch, [(1, "a"), (2, None), (3, "c")], ["id", "name"]
+    )
+    with session:
+        assert session.count_rows("users") == 3
+        rows = list(session.stream_rows("users", batch_size=2))
+    assert rows == [{"id": 1, "name": "a"}, {"id": 2, "name": None}, {"id": 3, "name": "c"}]
+    assert log[0] == ("SELECT count(*) FROM `main`.`sales`.`users`", None)
+    assert connected[0]["catalog"] == "main" and connected[0]["schema"] == "sales"
+    assert connected[0]["access_token"] == "tok"
+
+
+def test_databricks_names_are_quoted_and_since_is_a_parameter(monkeypatch):
+    session, log, _ = _session_with(monkeypatch, [], ["v"])
+    with session:
+        session.count_rows("odd`name", since_column="updated at", since_value="x' OR 1=1")
+    sql, params = log[0]
+    assert sql == "SELECT count(*) FROM `main`.`sales`.`odd``name` WHERE `updated at` >= :since"
+    assert params == {"since": "x' OR 1=1"}
+
+
+def test_databricks_session_refuses_an_unsafe_schema():
+    from relational_schema_analyzer.connectors.databricks_source import DatabricksSession
+
+    with pytest.raises(ValueError, match="Unsafe Databricks schema"):
+        DatabricksSession({}, catalog="main", schema_name="x; DROP")
+
+
+def test_databricks_dump_table_to_csv(monkeypatch, tmp_path):
+    session, _, _ = _session_with(monkeypatch, [(1, "a"), (2, None)], ["id", "name"])
+    with session:
+        out = tmp_path / "t.csv"
+        assert session.dump_table_to_csv("t", out) == 2
+    assert out.read_text().splitlines() == ["id,name", "1,a", "2,"]
