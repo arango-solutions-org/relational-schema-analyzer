@@ -283,3 +283,47 @@ class TestDecliningIsNotFailing:
         s = score_primary_keys(schema, profile, corpus="t")
         assert ("orders", ("order_id",)) in s.missed
         assert not s.declined
+
+
+class TestTheRunnerReportsWhatMoved:
+    """``corpus_run.compare`` is what a reviewer reads, so it must name every key that moved."""
+
+    def _run(self, missed=(), spurious=(), declined=None):
+        s = {
+            "expected": 2,
+            "proposed": 2,
+            "correct": 1,
+            "precision": 0.5,
+            "recall": 0.5,
+            "missed": list(missed),
+            "spurious": list(spurious),
+            "declined": declined or {},
+        }
+        return {m: {"chinook": s, "ALL": s} for m in ("names", "sampled", "keys")}
+
+    def test_an_unchanged_run_reports_nothing(self):
+        from tests.corpus_run import compare
+
+        run = self._run(missed=["a(x) -> b(y)"])
+        assert compare(run, run) == []
+
+    def test_a_found_key_and_a_new_wrong_proposal_are_both_named(self):
+        from tests.corpus_run import compare
+
+        before = self._run(missed=["a(x) -> b(y)"])
+        now = self._run(spurious=["c(z) -> d(w)"])
+        moved = compare(before, now)
+        assert "[names] chinook: now found: a(x) -> b(y)" in moved
+        assert "[names] chinook: new wrong proposal: c(z) -> d(w)" in moved
+
+    def test_a_decline_is_reported_apart_from_a_miss(self):
+        from tests.corpus_run import compare
+
+        moved = compare(self._run(), self._run(declined={"t": "empty table"}))
+        assert moved and all("now declined: t" in line for line in moved)
+
+    def test_the_pooled_line_is_not_compared_twice(self):
+        from tests.corpus_run import compare
+
+        moved = compare(self._run(), self._run(missed=["a(x) -> b(y)"]))
+        assert not any(" ALL:" in line for line in moved)
