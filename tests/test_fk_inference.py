@@ -1850,3 +1850,91 @@ class TestSharedSamplerPlumbing:
         conn = self._Conn([(None,)])
         assert self._sampler(cls, conn)("child", "pid", "parent", "id") is None
         assert len(conn.sql) == 1, "nothing to compare, so no normalized pass"
+
+
+class TestSelfReferences:
+    """A row pointing at another row of its own table, accepted on its name only (#46).
+
+    The corpus missed exactly two of these: ``employee.reports_to`` (Chinook) and
+    ``employees.reports_to`` (Northwind).
+    """
+
+    @staticmethod
+    def _people(name: str, col: str, pk: str = "employee_id") -> Table:
+        return _tbl(
+            name,
+            [(pk, "integer", False, True), (col, "integer", True, False)],
+            pk=[pk],
+        )
+
+    @staticmethod
+    def _refs(schema: Schema) -> set[tuple[str, str, str, str]]:
+        return {
+            (c.table, c.columns[0], c.foreign_table, c.foreign_columns[0])
+            for c in infer_foreign_keys(schema)
+        }
+
+    def test_reports_to_points_at_its_own_table(self):
+        (fk,) = infer_foreign_keys(_schema(self._people("employees", "reports_to")))
+        assert (fk.table, fk.foreign_table, fk.foreign_columns) == (
+            "employees",
+            "employees",
+            ["employee_id"],
+        )
+        assert fk.method == "self_reference"
+        assert fk.confidence == pytest.approx(0.8)  # 0.7, plus identical types
+        assert "reports_to" in fk.evidence[0]
+
+    def test_camel_case_reports_to(self):
+        refs = self._refs(_schema(self._people("Employee", "ReportsTo", pk="EmployeeId")))
+        assert refs == {("Employee", "ReportsTo", "Employee", "EmployeeId")}
+
+    def test_a_parent_in_any_table(self):
+        s = _schema(
+            _tbl("category", [("category_id", "integer", False, True),
+                              ("parent_category_id", "integer", True, False)],
+                 pk=["category_id"]),
+            _tbl("nodes", [_INT_PK, ("parent_id", "integer", True, False)], pk=["id"]),
+        )
+        assert self._refs(s) == {
+            ("category", "parent_category_id", "category", "category_id"),
+            ("nodes", "parent_id", "nodes", "id"),
+        }
+
+    def test_a_manager_only_in_a_table_of_people(self):
+        # departments.manager_id names an employee, not another department.
+        s = _schema(
+            self._people("employees", "manager_id"),
+            _tbl("departments", [_INT_PK, ("manager_id", "integer", True, False)], pk=["id"]),
+        )
+        assert self._refs(s) == {("employees", "manager_id", "employees", "employee_id")}
+
+    def test_a_role_word_that_names_another_table_is_not_a_self_reference(self):
+        s = _schema(self._people("employee", "parent_company_id"))
+        assert self._refs(s) == set()
+
+    def test_a_description_is_not_a_self_reference(self):
+        s = _schema(
+            _tbl("employees", [("employee_id", "integer", False, True),
+                               ("manager_name", "text", True, False)],
+                 pk=["employee_id"])
+        )
+        assert self._refs(s) == set()
+
+    def test_types_must_still_agree(self):
+        s = _schema(
+            _tbl("employees", [("employee_id", "integer", False, True),
+                               ("reports_to", "boolean", True, False)],
+                 pk=["employee_id"])
+        )
+        assert self._refs(s) == set()
+
+    def test_never_the_column_itself(self):
+        s = _schema(_tbl("nodes", [("parent_id", "integer", False, True)], pk=["parent_id"]))
+        assert self._refs(s) == set()
+
+    def test_a_partition_still_never_points_at_its_parent(self):
+        parent = _tbl("payment", [_INT_PK, ("rental_id", "integer", True, False)], pk=["id"])
+        child = _tbl("payment_p1", [_INT_PK, ("payment_id", "integer", True, False)], pk=["id"])
+        child.partition_of = "payment"
+        assert self._refs(_schema(parent, child)) == set()
