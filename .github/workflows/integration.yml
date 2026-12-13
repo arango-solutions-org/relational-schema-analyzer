@@ -5,10 +5,15 @@ name: Integration (live databases)
 # Server and cloud warehouses (Snowflake/Databricks) plug in via DSN env/secrets
 # using the same harness; Snowflake also has always-on embedded coverage via
 # fakesnow in the main CI workflow.
+#
+# Runs on pull requests too (#39). It used to run only after a merge, so it gated
+# nothing: it once failed on every push to main for twelve days before anyone saw it.
+# The job takes about 90 seconds and the service containers cost nothing.
 
 on:
   push:
     branches: [main]
+  pull_request:
   workflow_dispatch:
 
 jobs:
