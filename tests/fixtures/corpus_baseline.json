@@ -91,19 +91,17 @@
   },
   "names": {
     "ALL": {
-      "correct": 58,
+      "correct": 60,
       "declined": {},
       "expected": 63,
       "missed": [
         "customer(support_rep_id) -> employee(employee_id)",
-        "employee(reports_to) -> employee(employee_id)",
-        "employees(reports_to) -> employees(employee_id)",
         "film(original_language_id) -> language(language_id)",
         "orders(ship_via) -> shippers(shipper_id)"
       ],
-      "precision": 0.9354838709677419,
-      "proposed": 62,
-      "recall": 0.9206349206349206,
+      "precision": 0.9375,
+      "proposed": 64,
+      "recall": 0.9523809523809523,
       "spurious": [
         "actor_info(actor_id) -> actor(actor_id)",
         "payment_p2022_07(customer_id) -> customer(customer_id)",
@@ -112,29 +110,27 @@
       ]
     },
     "chinook": {
-      "correct": 9,
+      "correct": 10,
       "declined": {},
       "expected": 11,
       "missed": [
-        "customer(support_rep_id) -> employee(employee_id)",
-        "employee(reports_to) -> employee(employee_id)"
+        "customer(support_rep_id) -> employee(employee_id)"
       ],
       "precision": 1.0,
-      "proposed": 9,
-      "recall": 0.8181818181818182,
+      "proposed": 10,
+      "recall": 0.9090909090909091,
       "spurious": []
     },
     "northwind": {
-      "correct": 11,
+      "correct": 12,
       "declined": {},
       "expected": 13,
       "missed": [
-        "employees(reports_to) -> employees(employee_id)",
         "orders(ship_via) -> shippers(shipper_id)"
       ],
       "precision": 1.0,
-      "proposed": 11,
-      "recall": 0.8461538461538461,
+      "proposed": 12,
+      "recall": 0.9230769230769231,
       "spurious": []
     },
     "pagila": {
@@ -157,19 +153,17 @@
   },
   "sampled": {
     "ALL": {
-      "correct": 58,
+      "correct": 60,
       "declined": {},
       "expected": 63,
       "missed": [
         "customer(support_rep_id) -> employee(employee_id)",
-        "employee(reports_to) -> employee(employee_id)",
-        "employees(reports_to) -> employees(employee_id)",
         "film(original_language_id) -> language(language_id)",
         "orders(ship_via) -> shippers(shipper_id)"
       ],
-      "precision": 0.9354838709677419,
-      "proposed": 62,
-      "recall": 0.9206349206349206,
+      "precision": 0.9375,
+      "proposed": 64,
+      "recall": 0.9523809523809523,
       "spurious": [
         "actor_info(actor_id) -> actor(actor_id)",
         "payment_p2022_07(customer_id) -> customer(customer_id)",
@@ -178,29 +172,27 @@
       ]
     },
     "chinook": {
-      "correct": 9,
+      "correct": 10,
       "declined": {},
       "expected": 11,
       "missed": [
-        "customer(support_rep_id) -> employee(employee_id)",
-        "employee(reports_to) -> employee(employee_id)"
+        "customer(support_rep_id) -> employee(employee_id)"
       ],
       "precision": 1.0,
-      "proposed": 9,
-      "recall": 0.8181818181818182,
+      "proposed": 10,
+      "recall": 0.9090909090909091,
       "spurious": []
     },
     "northwind": {
-      "correct": 11,
+      "correct": 12,
       "declined": {},
       "expected": 13,
       "missed": [
-        "employees(reports_to) -> employees(employee_id)",
         "orders(ship_via) -> shippers(shipper_id)"
       ],
       "precision": 1.0,
-      "proposed": 11,
-      "recall": 0.8461538461538461,
+      "proposed": 12,
+      "recall": 0.9230769230769231,
       "spurious": []
     },
     "pagila": {

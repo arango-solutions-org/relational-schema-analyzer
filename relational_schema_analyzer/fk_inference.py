@@ -46,6 +46,12 @@ patterns:
 4. Direct PK-name match across tables for non-generic PK names
    (``sku`` in one table and ``sku`` as PK of another; we never match
    bare ``id``).
+5. A self-reference, on the name only (#46): ``reports_to``, ``parent_id`` or
+   ``parent_category_id`` in ``category`` point at the table's own primary key, and
+   ``manager_id`` / ``supervisor_id`` do so in a table of people (``employees``, not
+   ``departments``). Base 0.7, method ``self_reference``. Value overlap cannot
+   support one, because a table's own key contains nearly any small integer column's
+   values.
 
 Patterns 1–3 look for the target table by exact name first. Only when none exists
 do they accept one behind a known table-name prefix (``dim_customer``,
@@ -118,7 +124,9 @@ logger = get_logger(__name__)
 # ── Public models ────────────────────────────────────────────────────
 
 
-InferenceMethod = Literal["name_suffix", "name_no_underscore", "pk_name_match", "composite"]
+InferenceMethod = Literal[
+    "name_suffix", "name_no_underscore", "pk_name_match", "composite", "self_reference"
+]
 
 
 class InferredForeignKey(BaseModel):
@@ -500,11 +508,11 @@ def _partition_family(table: Table) -> str:
     between every pair of siblings. **56 of the 60 wrong proposals across the whole
     corpus came from that one table.**
 
-    Note that a table is trivially in its own family, so the check also rejects a
-    self-reference. That is invisible today because every candidate path already
-    excludes one — but ``category.parent_id -> category.category_id`` is a real
-    pattern, and anyone adding support for it has to relax this too, not only the
-    guards that look like they are the ones in the way.
+    A table is trivially in its own family, so :func:`_make_candidate` applies this
+    only between two *different* tables. A self-reference (``employees.reports_to ->
+    employees.employee_id``) comes from one path only, :func:`_self_reference_candidate`,
+    which accepts it on the column's name; every other path still excludes the
+    column's own table.
     """
     return (table.partition_of or table.name).lower()
 
@@ -630,6 +638,11 @@ def _candidates_for_column(
             if cand is not None:
                 candidates.append(cand)
 
+    # A row pointing at another row of its own table (#46): only on the column's name.
+    self_ref = _self_reference_candidate(schema, table_name, col)
+    if self_ref is not None:
+        candidates.append(self_ref)
+
     # One slot per target table (#95), then trim to top-N per column. A target found by
     # a name pattern and again by key name (`orders.customer_id` -> `customers`) appeared
     # twice here, and the repeat could take the last slot from a different suggestion;
@@ -643,6 +656,76 @@ def _candidates_for_column(
             best[cand.foreign_table] = cand
     candidates = sorted(best.values(), key=lambda c: c.confidence, reverse=True)
     return candidates[: opts.max_candidates_per_column]
+
+
+#: Words that say a column points at another row of its own table, in any table:
+#: ``category.parent_id``, ``employee.reports_to``.
+_SELF_ROLE_WORDS = frozenset({"parent"})
+#: Words that say so only in a table of people. ``employees.manager_id`` names another
+#: employee, but ``departments.manager_id`` names an employee too, not a department.
+_PERSON_ROLE_WORDS = frozenset({"manager", "supervisor", "superior"})
+#: Singular names of tables that hold people, for :data:`_PERSON_ROLE_WORDS`.
+_PERSON_TABLES = frozenset(
+    {"employee", "staff", "user", "person", "people", "member", "worker", "agent", "personnel"}
+)
+#: Suffixes that name the key, not the thing: ``parent_id``, ``manager_key``.
+_KEY_WORDS = frozenset({"id", "key", "no", "num", "code", "ref"})
+#: Base confidence of a self-reference. It rests on the name alone: value overlap
+#: cannot support it, because a table's own sequential key contains nearly any small
+#: integer column's values (#46, as NVIDIA Auto Ontology found).
+_SELF_REFERENCE_BASE = 0.7
+
+
+def _self_reference_candidate(
+    schema: Schema, table_name: str, col: Column
+) -> Optional[InferredForeignKey]:
+    """``col`` pointing at its own table's primary key, if its name says so (#46).
+
+    The name has to carry it, because nothing else can: ``reports_to``, ``parent_id``,
+    ``parent_category_id`` in ``category``, or ``manager_id`` in a table of people. What
+    is left after the role word and a key suffix must be empty or the table's own name,
+    so ``parent_company_id`` in ``employee`` is not one (it names another table, for
+    the ordinary patterns), and neither is ``manager_name`` (a description).
+
+    The target is the table's single-column primary key, never the column itself.
+    """
+    table = schema.tables.get(table_name)
+    if table is None or len(table.primary_key) != 1 or table.primary_key[0] == col.name:
+        return None
+    tokens = [t for t in _CAMEL_BOUNDARY.sub("_", col.name).lower().split("_") if t]
+    if tokens[:2] == ["reports", "to"] or tokens[:1] == ["reportsto"]:
+        role, rest = "reports_to", tokens[2 if tokens[0] == "reports" else 1 :]
+    else:
+        roles = [t for t in tokens if t in _SELF_ROLE_WORDS | _PERSON_ROLE_WORDS]
+        if len(roles) != 1:
+            return None
+        role = roles[0]
+        rest = [t for t in tokens if t != role]
+    rest = [t for t in rest if t not in _KEY_WORDS]
+
+    split = _table_name_prefix(table_name)
+    own_names = set(_exact_name_forms(table_name)) | ({split[1]} if split else set())
+    own_singular = {_singularize(n) for n in own_names} | own_names
+    if rest:
+        joined = "_".join(rest)
+        if own_names.isdisjoint({joined, _pluralize(joined), _singularize(joined)}):
+            return None
+    if role in _PERSON_ROLE_WORDS and own_singular.isdisjoint(_PERSON_TABLES):
+        return None
+
+    target = table.primary_key[0]
+    return _make_candidate(
+        schema,
+        table_name,
+        [col.name],
+        table_name,
+        [target],
+        method="self_reference",
+        base_confidence=_SELF_REFERENCE_BASE,
+        evidence=[
+            f"name '{col.name}' says it refers to another row of '{table_name}' ({role})"
+        ],
+    )
 
 
 def _split_prefix(col_lower: str) -> list[tuple[str, str, InferenceMethod, float]]:
@@ -897,7 +980,7 @@ def _make_candidate(
     foreign_tbl = schema.tables.get(foreign_table)
     if local_tbl is None or foreign_tbl is None:
         return None
-    if _same_partition_family(schema, table, foreign_table):
+    if table != foreign_table and _same_partition_family(schema, table, foreign_table):
         return None  # the same table twice; see _partition_family
 
     confidence = base_confidence
