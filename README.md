@@ -68,10 +68,11 @@ documentation-grade metadata even when unenforced). Where nothing is declared,
 (`account_id` ↔ `accounts`) and confirms them with **bounded value-overlap
 sampling** — the fraction of a child column's distinct values present in the
 candidate parent, computed on samples, never bulk reads. Inferred keys carry a
-confidence score so downstream review can accept or reject them. Sampler
-coverage is per-connector (PostgreSQL, MySQL, SQL Server, DuckDB, SQLite, CSV today; the
-Snowflake value sampler is tracked work — until then Snowflake inference is
-declared-keys + name heuristics).
+confidence score so downstream review can accept or reject them. Every live
+source has a value sampler: PostgreSQL, MySQL, SQL Server, Snowflake (cost-governed),
+Databricks, DuckDB, SQLite and CSV. dbt manifests and OSI documents hold no rows, so
+they have none. `analyze` does not sample yet: it proposes by name only, and
+sampling needs `infer_foreign_keys` with a sampler (#42).
 
 **"Do you use the source's own catalog?"** Yes — introspection *is* catalog
 reading: `INFORMATION_SCHEMA`/`SHOW` surfaces for tables, columns, types, and
