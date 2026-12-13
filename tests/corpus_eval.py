@@ -96,6 +96,14 @@ class Score:
     #: Measured: Pagila loaded without its data reported recall 0.000 across 22
     #: tables the profiler had correctly reported as "empty table".
     declined: dict[str, str] = field(default_factory=dict)
+    #: Proposals there is no answer for, kept out of ``proposed`` and ``spurious``:
+    #: their source is a view, and a view cannot declare a key. ``actor_info.actor_id
+    #: -> actor`` is a real link in meaning; scoring it wrong would push inference to
+    #: stop seeing views, which an ontology over the database needs.
+    unchecked: set[Item] = field(default_factory=set)
+    #: Each proposal's confidence, so a run can show whether the score separates right
+    #: from wrong (#27 step 3), not only how many of each there were.
+    scores: dict[Item, float] = field(default_factory=dict)
 
     @property
     def precision(self) -> Optional[float]:
@@ -153,15 +161,24 @@ def score_fk_inference(
     corpus: str,
     options: Optional[InferenceOptions] = None,
     sampler: Any = None,
+    undeclared: Iterable[Ref] = (),
 ) -> Score:
-    """Strip the declared foreign keys, re-infer them, and score the result."""
-    truth = declared_refs(schema)
+    """Strip the declared foreign keys, re-infer them, and score the result.
+
+    ``undeclared`` adds keys the dump should declare and does not, each one checked by
+    hand: without them a right answer is scored as wrong.
+    """
+    truth = declared_refs(schema) | set(undeclared)
+    views = {name.lower() for name, t in schema.tables.items() if t.is_view}
     candidates = infer_foreign_keys(
         without_foreign_keys(schema), options=options, sampler=sampler
     )
-    found = {
-        _ref(c.table, c.columns, c.foreign_table, c.foreign_columns) for c in candidates
+    scores = {
+        _ref(c.table, c.columns, c.foreign_table, c.foreign_columns): c.confidence
+        for c in candidates
     }
+    unchecked = {r for r in scores if r[0] in views and r not in truth}
+    found = set(scores) - unchecked
     correct = truth & found
     return Score(
         corpus=corpus,
@@ -170,6 +187,8 @@ def score_fk_inference(
         correct=len(correct),
         missed=truth - found,
         spurious=found - truth,
+        unchecked=unchecked,
+        scores={r: scores[r] for r in found},
     )
 
 
@@ -222,4 +241,5 @@ def total(scores: Iterable[Score], *, corpus: str = "ALL") -> Score:
         # Keyed by corpus too: Chinook and Pagila both have a `customer`, and a shared
         # key would count two declines as one and put the other back in the denominator.
         declined={f"{s.corpus}.{k}": v for s in scores for k, v in s.declined.items()},
+        unchecked=set().union(*(s.unchecked for s in scores)) if scores else set(),
     )

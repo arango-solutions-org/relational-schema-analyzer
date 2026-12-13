@@ -985,7 +985,28 @@ Planned next:
      - [#27](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/27),
        step 3: 61 of 62 proposals score exactly 0.85, right and wrong alike. Feed the score
        the signals that already exist (exact or suffix match, competing targets, exact or
-       compatible types, overlap), then test each rule by switching it off.
+       compatible types, overlap), then test each rule by switching it off. **Done, and
+       the premise did not hold.** None of the four "wrong" proposals was a wrong guess:
+       three are keys Pagila's dump forgets to declare (`payment_p2022_07`, whose sister
+       partitions declare the same three) and one comes from a view, which cannot declare
+       a key. With nothing wrong to separate, the three databases cannot measure the
+       score, so the harness now also reads a folder of SQLite files
+       (`corpus_run --sqlite`), and the BIRD benchmark's 11 dev databases (104 declared
+       keys, messy names, kept out of git under their CC BY-SA licence) have real
+       mistakes. Each rule switched off in turn, over all 14 databases: the identical-type
+       bonus, the NOT NULL penalty, the UNIQUE-target penalty, the overlap bumps and the
+       differences between the name patterns' base scores change no proposal and move
+       ranking quality by under 0.02; one rule, a column named like another table's
+       unique key (pattern 4), made 19 of the 22 wrong proposals, all descriptive columns
+       (`circuits.url -> races.url`, `Country.name -> League.name`). Pattern 4 now skips
+       a descriptive name (key profiling's test) unless values will be sampled, when
+       overlap decides: BIRD precision from names 0.731 to 0.966, nothing right lost, the
+       three databases and every sampled run unchanged. The harness counts a view's
+       proposals apart (`unchecked`), takes keys a dump forgot (`UNDECLARED`,
+       `--undeclared`), and prints each run's right and wrong proposals by score.
+       Corpus on names: precision 1.000, recall 0.955. Left: the two composite proposals
+       still wrong on BIRD, and whether to delete the constants that measured as inert
+       (issues below).
      - [#80](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/80)
        waits for the four above: it finds keys from values alone, so it is the change most
        likely to match by coincidence.
