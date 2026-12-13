@@ -961,8 +961,18 @@ Planned next:
      Chinook, Northwind and Pagila corpus before and after.
      - Measure first
        ([#27](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/27),
-       steps 1–2): load Pagila's data so its 22 primary keys can be checked, and make the
-       harness count a table it could not evaluate apart from a wrong answer.
+       steps 1–2). **Done.** The harness already counted a declined table apart from a
+       wrong answer (`Score.declined`). `tests/corpus_run.py` now runs the measurement
+       against a Postgres holding the three databases (r2g's compose loads them, Pagila's
+       data included) and compares it with `tests/fixtures/corpus_baseline.json`, naming
+       every key that moved. Baseline on 0.18.1: foreign keys 58 of 63, precision 0.935,
+       recall 0.921, the same with value sampling as without; primary keys 36 of 47 with
+       2 declined (empty tables). Pagila's 8 "wrong" primary keys are `payment` and its
+       partitions: Postgres makes a partitioned table's key include the partition column,
+       so the declared key is `(payment_date, payment_id)`, and RSA proposes the smaller
+       `payment_id`, which is unique on its own. The foreign keys missed are #46's two
+       self-references and three role-named keys for #80 (`support_rep_id`, `ship_via`,
+       `original_language_id`).
      - [#95](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/95):
        a target found twice for one column takes two of its three suggestion slots.
      - [#46](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/46):
