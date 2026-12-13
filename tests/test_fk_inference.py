@@ -1401,6 +1401,48 @@ class TestCsvValueSampler:
 # ── MySQLValueSampler + create_value_sampler dispatch ────────────────
 
 
+class TestCsvNullMarker:
+    """Issue #47: ``\\N`` (Postgres ``COPY``, Snowflake unload) is NULL, not a key."""
+
+    FILES = {
+        "account.csv": "id,name\n1,a\n2,b\n",
+        "orders.csv": "id,account_id\n10,\\N\n11,\\N\n",
+        "orders_empty.csv": "id,account_id\n10,\n11,\n",
+        "orders_mixed.csv": "id,account_id\n10,1\n11,\\N\n12,2\n",
+    }
+
+    def _dir(self, tmp_path):
+        for name, content in self.FILES.items():
+            (tmp_path / name).write_text(content)
+        return tmp_path
+
+    def test_a_column_of_null_markers_is_no_evidence_like_an_empty_one(self, tmp_path):
+        s = CsvValueSampler(str(self._dir(tmp_path)))
+        assert s("orders_empty", "account_id", "account", "id") is None
+        # Before the fix this was Overlap(0.0): a veto of a valid, merely empty, key.
+        assert s("orders", "account_id", "account", "id") is None
+
+    def test_null_markers_do_not_dilute_a_real_overlap(self, tmp_path):
+        s = CsvValueSampler(str(self._dir(tmp_path)))
+        # Before the fix: 2/3, with \\N counted as a third, unmatched value.
+        assert s("orders_mixed", "account_id", "account", "id") == 1.0
+
+    def test_denormalisation_probes_skip_null_markers_too(self, tmp_path):
+        s = CsvValueSampler(str(self._dir(tmp_path)))
+        assert s.distinct_ratio("orders", "account_id") is None
+        assert s.distinct_ratio("orders_mixed", "account_id") == 1.0
+
+    def test_an_empty_list_keeps_the_marker_as_text(self, tmp_path):
+        s = CsvValueSampler(str(self._dir(tmp_path)), null_values=())
+        assert s("orders", "account_id", "account", "id") == 0.0
+
+    def test_the_factory_passes_the_source_param_through(self, tmp_path):
+        d = str(self._dir(tmp_path))
+        assert create_value_sampler("csv", d).null_values == ("\\N",)
+        assert create_value_sampler("csv", d, source_params={"null_values": "NULL"}).null_values == ("NULL",)
+        assert create_value_sampler("csv", d, source_params={"null_values": []}).null_values == ()
+
+
 class TestMySQLValueSampler:
     def test_database_taken_from_url(self):
         s = MySQLValueSampler("mysql://u:p@h/shop")

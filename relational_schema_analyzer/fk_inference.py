@@ -2141,6 +2141,12 @@ class SqliteValueSampler(DuckDbValueSampler):
 # ── Concrete CSV value sampler ──────────────────────────────────────
 
 
+#: What :class:`CsvValueSampler` reads as NULL by default: ``\N``, as written by
+#: PostgreSQL's text-format ``COPY`` and Snowflake's default unload (issue #47).
+#: r2g's CSV source uses the same default.
+CSV_DEFAULT_NULL_VALUES: tuple[str, ...] = ("\\N",)
+
+
 class CsvValueSampler:
     """Sampler that computes FK value-overlap ratios across CSV files.
 
@@ -2157,6 +2163,15 @@ class CsvValueSampler:
     match on their textual token, which is what actually joins in the
     file.
 
+    ``null_values`` are read as NULL, not as values (issue #47). The default,
+    ``\\N``, is how PostgreSQL's text-format ``COPY`` and Snowflake's default
+    unload write NULL; a column of them would otherwise score as a key that
+    matches nothing, and the zero-overlap veto would drop a valid foreign key.
+    Pass ``()`` to keep ``\\N`` as text. ``""`` is deliberately not a default:
+    Polars applies ``null_values`` whatever the quoting, so it would also null a
+    quoted empty string, which PostgreSQL's CSV format writes for ``''``. Empty
+    fields are already left out of every comparison (:meth:`_present`).
+
     The sampler is resilient: any read failure (missing file, unreadable
     column, Polars error) is logged and surfaced as ``None`` so the
     name-based score still wins. ``close`` is a no-op; the context-manager
@@ -2170,12 +2185,15 @@ class CsvValueSampler:
         delimiter: str = ",",
         has_header: bool = True,
         limit: int = 10_000,
+        null_values: Sequence[str] = CSV_DEFAULT_NULL_VALUES,
     ) -> None:
         from pathlib import Path
 
         self.connection_string = connection_string
         self.delimiter = delimiter
         self.has_header = has_header
+        # r2g's subclass sets this attribute itself, after calling this constructor.
+        self.null_values = tuple(null_values)
         self.limit = max(100, int(limit))
         self.directory = Path(connection_string).expanduser()
 
@@ -2255,6 +2273,7 @@ class CsvValueSampler:
                 columns=columns,
                 n_rows=self.limit if bounded else None,
                 infer_schema_length=0,  # read everything as Utf8 (raw text)
+                null_values=list(self.null_values) or None,
             )
         except Exception as err:  # noqa: BLE001
             logger.warning("csv_sampler_read_failed", table=table, columns=columns, error=str(err))
@@ -2747,10 +2766,12 @@ def create_value_sampler(
             connection_string, schema_name=pg_schema, limit=limit, **governance
         )
     if key == "csv":
+        null_values = params.get("null_values", CSV_DEFAULT_NULL_VALUES)
         return CsvValueSampler(
             connection_string,
             delimiter=params.get("delimiter", ","),
             has_header=bool(params.get("has_header", True)),
             limit=limit,
+            null_values=(null_values,) if isinstance(null_values, str) else tuple(null_values),
         )
     return None
