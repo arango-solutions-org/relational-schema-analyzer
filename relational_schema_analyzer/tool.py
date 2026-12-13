@@ -23,7 +23,8 @@ Request shape (relational variant of the shared tool contract):
                                         # bitemporal fingerprint-continuity (see below)
       },
       "analysisOptions": {
-        "keyOverlay": { ... }           # optional: human-declared keys (see below)
+        "keyOverlay": { ... },          # optional: human-declared keys (see below)
+        "sampleForeignKeyOverlap": true # optional: check inferred keys against the data
       },
       "owl": { "format": "turtle"|"jsonld", "iriBase": "...", "physIriBase": "..." },
       "r2rml": { "iriBase": "...", "dataIriBase": "...", "mappingIriBase": "..." }
@@ -55,6 +56,13 @@ the request with ``INVALID_REQUEST``, never silently does nothing. It sits in
 curator declarations (``declaredReferences``); a different name, because ASA verifies those
 against the database while an overlay is asserted, not verified (#71).
 
+``analysisOptions.sampleForeignKeyOverlap`` checks each inferred foreign key against the
+data with the source's value sampler (#42): overlap raises or lowers its confidence, and a
+key whose values match nothing is dropped. Off by default, because it queries the source
+(Snowflake's sampler is governed by a query budget). It needs a live ``source``: a captured
+``input.physical`` has no rows to sample, so asking for both fails with ``INVALID_REQUEST``.
+The name is arango-schema-analyzer's, for the same option.
+
 Response envelope (aligned with the shared response contract):
 
     { "contractVersion": "1", "requestId": ..., "operation": ..., "ok": bool,
@@ -66,6 +74,7 @@ from __future__ import annotations
 from typing import Any
 
 from .analyzer import RelationalSchemaAnalyzer
+from .fk_inference import create_value_sampler
 from .bitemporal import PriorRun
 from .owl_export import export_owl_jsonld, export_owl_turtle
 from .pipeline import load_physical
@@ -138,18 +147,58 @@ def run_tool(request: dict[str, Any]) -> dict[str, Any]:
 
     try:
         physical = _load_physical(request)
+        sampler = _value_sampler(request) if operation != "snapshot" else None
     except ValueError as err:
         return _error(request, "INVALID_REQUEST", str(err))
     except Exception as err:  # noqa: BLE001 - surface source/connection failures cleanly
         return _error(request, "SOURCE_ERROR", str(err))
 
     try:
+        return _run(request, operation, physical, sampler)
+    finally:
+        close = getattr(sampler, "close", None)
+        if close is not None:
+            close()
+
+
+def _value_sampler(request: dict[str, Any]) -> Any:
+    """The source's value sampler when ``analysisOptions.sampleForeignKeyOverlap`` asks."""
+    options = request.get("analysisOptions")
+    wanted = options.get("sampleForeignKeyOverlap") if isinstance(options, dict) else None
+    if wanted is None or wanted is False:
+        return None
+    if wanted is not True:
+        raise ValueError("analysisOptions.sampleForeignKeyOverlap must be true or false")
+    given = request.get("input")
+    source = request.get("source")
+    if (isinstance(given, dict) and given.get("physical") is not None) or not isinstance(
+        source, dict
+    ):
+        raise ValueError(
+            "analysisOptions.sampleForeignKeyOverlap needs a live 'source' to sample; "
+            "a captured input.physical has no rows"
+        )
+    sampler = create_value_sampler(
+        source["type"],
+        source["url"],
+        pg_schema=source.get("schema", "public"),
+        source_params=source.get("params"),
+    )
+    if sampler is None:
+        raise ValueError(f"source type {source['type']!r} has no value sampler")
+    return sampler
+
+
+def _run(
+    request: dict[str, Any], operation: str, physical: PhysicalSchema, sampler: Any
+) -> dict[str, Any]:
+    try:
         if operation == "snapshot":
             return _response(
                 request, ok=True, result={"physical": physical.model_dump(mode="json")}
             )
 
-        analysis = RelationalSchemaAnalyzer().analyze(physical)
+        analysis = RelationalSchemaAnalyzer(value_sampler=sampler).analyze(physical)
 
         if operation == "analyze":
             return _response(request, ok=True, result={"analysis": analysis.to_bundle()})

@@ -176,7 +176,7 @@
       "edgeCollections": 3
     },
     "assumptions": [
-      "No foreign keys were declared; 3 relationship(s) were inferred from naming heuristics (review)."
+      "No foreign keys were declared; 3 relationship(s) were inferred from naming heuristics without checking the data (review)."
     ],
     "confidence": 0.64,
     "detectedPatterns": [
@@ -328,11 +328,16 @@
     "relationships": {
       "Books_Authors": {
         "enforced": false,
+        "evidence": [
+          "name pattern 'author_id' \u2192 authors.id",
+          "identical data_type 'integer'"
+        ],
         "fromColumns": [
           "author_id"
         ],
         "fromTable": "books",
         "inferred": true,
+        "method": "name_suffix",
         "style": "FOREIGN_KEY",
         "toColumns": [
           "id"
@@ -341,11 +346,16 @@
       },
       "Loans_Books": {
         "enforced": false,
+        "evidence": [
+          "name pattern 'book_id' \u2192 books.id",
+          "identical data_type 'integer'"
+        ],
         "fromColumns": [
           "book_id"
         ],
         "fromTable": "loans",
         "inferred": true,
+        "method": "name_suffix",
         "style": "FOREIGN_KEY",
         "toColumns": [
           "id"
@@ -354,11 +364,16 @@
       },
       "Loans_Members": {
         "enforced": false,
+        "evidence": [
+          "name pattern 'member_id' \u2192 members.id",
+          "identical data_type 'integer'"
+        ],
         "fromColumns": [
           "member_id"
         ],
         "fromTable": "loans",
         "inferred": true,
+        "method": "name_suffix",
         "style": "FOREIGN_KEY",
         "toColumns": [
           "id"
