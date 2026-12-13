@@ -70,6 +70,7 @@ class RelationalSchemaAnalyzer:
         max_repair_attempts: int = MAX_REPAIR_ATTEMPTS,
         discover_taxonomy: bool = False,
         specialization_counter: Any | None = None,
+        value_sampler: Any | None = None,
     ) -> None:
         self.llm_provider = llm_provider
         self.model = model
@@ -84,6 +85,10 @@ class RelationalSchemaAnalyzer:
         # leaving them null.
         self.discover_taxonomy = discover_taxonomy
         self.specialization_counter = specialization_counter
+        # Checks inferred foreign keys against the data (#42). Off by default like the
+        # rest: it queries the source, and on Snowflake that costs money. Build one with
+        # ``create_value_sampler`` for the source the schema came from.
+        self.value_sampler = value_sampler
 
     def _provider_and_model(self) -> tuple[Any | None, str | None]:
         if self.llm_provider is None:
@@ -124,7 +129,7 @@ class RelationalSchemaAnalyzer:
         }
 
     def analyze(self, physical: PhysicalSchema) -> Analysis:
-        result = infer_baseline(physical)
+        result = infer_baseline(physical, sampler=self.value_sampler)
         conceptual = result["conceptualSchema"]
         physical_mapping = result["physicalMapping"]
 

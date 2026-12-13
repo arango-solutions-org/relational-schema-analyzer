@@ -36,6 +36,7 @@ from .owl_export import (
     export_owl_turtle,
 )
 from .bitemporal import PriorRun
+from .fk_inference import create_value_sampler
 from .log import keep_logs_off_stdout
 from .overlay import OverlayError, load_key_overlay
 from .pipeline import load_physical
@@ -81,6 +82,18 @@ def _add_source_args(p: argparse.ArgumentParser) -> None:
         help=(
             "Merge human-declared primary/foreign/unique keys from a JSON or YAML overlay "
             "(for sources whose catalog declares none, e.g. BigQuery, Glue, Hive)"
+        ),
+    )
+
+
+def _add_sampling_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--sample-overlap",
+        action="store_true",
+        help=(
+            "Check each inferred foreign key against the data with the source's value "
+            "sampler: overlap raises or lowers its confidence, and a key whose values "
+            "match nothing is dropped. Needs --source and --url; it queries the source."
         ),
     )
 
@@ -164,16 +177,43 @@ def _cmd_snapshot(args: argparse.Namespace) -> int:
     return 0
 
 
+def _analyzer(args: argparse.Namespace) -> RelationalSchemaAnalyzer:
+    """The analyzer, with the source's value sampler when ``--sample-overlap`` asks (#42)."""
+    if not getattr(args, "sample_overlap", False):
+        return RelationalSchemaAnalyzer()
+    if args.from_snapshot or not (args.source and args.url):
+        raise SystemExit(
+            "error: --sample-overlap needs --source and --url; a snapshot has no rows"
+        )
+    params = {"delimiter": args.delimiter, "has_header": not args.no_header}
+    sampler = create_value_sampler(
+        args.source, args.url, pg_schema=args.schema, source_params=params
+    )
+    if sampler is None:
+        raise SystemExit(f"error: source type {args.source!r} has no value sampler")
+    return RelationalSchemaAnalyzer(value_sampler=sampler)
+
+
+def _analyze(args: argparse.Namespace, physical: PhysicalSchema) -> Any:
+    analyzer = _analyzer(args)
+    try:
+        return analyzer.analyze(physical)
+    finally:
+        close = getattr(analyzer.value_sampler, "close", None)
+        if close is not None:
+            close()
+
+
 def _cmd_analyze(args: argparse.Namespace) -> int:
     physical = _load_physical(args)
-    bundle = RelationalSchemaAnalyzer().analyze(physical).to_bundle()
+    bundle = _analyze(args, physical).to_bundle()
     _emit(_dump_json(bundle, pretty=args.pretty), args.out)
     return 0
 
 
 def _cmd_owl(args: argparse.Namespace) -> int:
     physical = _load_physical(args)
-    analysis = RelationalSchemaAnalyzer().analyze(physical)
+    analysis = _analyze(args, physical)
     if args.format == "turtle":
         payload = export_owl_turtle(
             analysis, base_iri=args.iri_base, phys_iri=args.phys_iri_base
@@ -189,7 +229,7 @@ def _cmd_owl(args: argparse.Namespace) -> int:
 
 def _cmd_r2rml(args: argparse.Namespace) -> int:
     physical = _load_physical(args)
-    analysis = RelationalSchemaAnalyzer().analyze(physical)
+    analysis = _analyze(args, physical)
     _emit(
         export_r2rml_turtle(
             analysis,
@@ -217,11 +257,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_analyze = sub.add_parser("analyze", help="Emit the conceptual bundle JSON")
     _add_source_args(p_analyze)
+    _add_sampling_args(p_analyze)
     _add_output_args(p_analyze)
     p_analyze.set_defaults(func=_cmd_analyze)
 
     p_owl = sub.add_parser("owl", help="Emit OWL (Turtle or JSON-LD)")
     _add_source_args(p_owl)
+    _add_sampling_args(p_owl)
     _add_output_args(p_owl)
     p_owl.add_argument(
         "--format", choices=["turtle", "jsonld"], default="turtle", help="OWL serialization"
@@ -236,6 +278,7 @@ def build_parser() -> argparse.ArgumentParser:
         "r2rml", help="Emit a W3C R2RML mapping document (Turtle)"
     )
     _add_source_args(p_r2rml)
+    _add_sampling_args(p_r2rml)
     _add_output_args(p_r2rml)
     # Shares --iri-base with `owl` on purpose: the mapping has to populate the
     # same ontology the OWL export declares.

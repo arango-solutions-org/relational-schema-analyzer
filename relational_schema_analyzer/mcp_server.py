@@ -89,18 +89,28 @@ def _install_auth(app: Any, expected_token: str) -> None:
 
 
 def _typed_request(
-    operation: str, *, key_overlay: dict[str, Any] | None = None, **fields: Any
+    operation: str,
+    *,
+    key_overlay: dict[str, Any] | None = None,
+    sample_foreign_key_overlap: bool = False,
+    **fields: Any,
 ) -> dict[str, Any]:
     """Build a v1 request dict for one operation, dropping unset (None) fields.
 
-    ``key_overlay`` travels as ``analysisOptions.keyOverlay``.
+    ``key_overlay`` travels as ``analysisOptions.keyOverlay``, and
+    ``sample_foreign_key_overlap`` as ``analysisOptions.sampleForeignKeyOverlap``.
     """
     req: dict[str, Any] = {"contractVersion": CONTRACT_VERSION, "operation": operation}
     for key, value in fields.items():
         if value is not None:
             req[key] = value
+    options: dict[str, Any] = {}
     if key_overlay is not None:
-        req["analysisOptions"] = {"keyOverlay": key_overlay}
+        options["keyOverlay"] = key_overlay
+    if sample_foreign_key_overlap:
+        options["sampleForeignKeyOverlap"] = True
+    if options:
+        req["analysisOptions"] = options
     return req
 
 
@@ -151,8 +161,13 @@ def build_app(*, host: str | None = None, port: int | None = None) -> Any:
         source: dict[str, Any] | None = None,
         input: dict[str, Any] | None = None,
         key_overlay: dict[str, Any] | None = None,
+        sample_foreign_key_overlap: bool = False,
     ) -> dict[str, Any]:
         """Analyze a source (or a captured ``input.physical``) into the bundle.
+
+        Foreign keys the source does not declare are inferred from column names. Set
+        ``sample_foreign_key_overlap`` to check each one against the data as well: it
+        needs a live ``source``, queries it, and drops a key whose values match nothing.
 
         Pass a previous run's bundle as ``input.previousAnalysis`` to enable bitemporal
         fingerprint-continuity: without it the valid time of an unchanged schema can only be
@@ -161,7 +176,13 @@ def build_app(*, host: str | None = None, port: int | None = None) -> Any:
         lacks; see the snapshot tool.
         """
         return run_tool(
-            _typed_request("analyze", source=source, input=input, key_overlay=key_overlay)
+            _typed_request(
+                "analyze",
+                source=source,
+                input=input,
+                key_overlay=key_overlay,
+                sample_foreign_key_overlap=sample_foreign_key_overlap,
+            )
         )
 
     @mcp.tool()

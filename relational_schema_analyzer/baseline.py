@@ -27,7 +27,7 @@ from __future__ import annotations
 from typing import Any
 
 from .discriminator import is_shared_pk_fk
-from .fk_inference import InferredForeignKey, infer_foreign_keys
+from .fk_inference import InferenceOptions, InferredForeignKey, infer_foreign_keys
 from .naming import convert_identifier
 from .overlay import overlay_applied, overlay_summary
 from .typemap import pg_type_to_json_type
@@ -167,10 +167,16 @@ def _unique_rel_type(base: str, fk_columns: list[str], used: set[str]) -> str:
     return candidate
 
 
-def infer_baseline(schema: PhysicalSchema) -> dict[str, Any]:
+def infer_baseline(schema: PhysicalSchema, *, sampler: Any = None) -> dict[str, Any]:
     """Deterministic baseline inference. Returns a dict with keys
     ``conceptualSchema``, ``physicalMapping``, ``detectedPatterns``,
-    ``reviewRequired``, ``assumptions``."""
+    ``reviewRequired``, ``assumptions``.
+
+    ``sampler`` (a value sampler for the same source, from ``create_value_sampler``)
+    checks each inferred foreign key against the data (#42): value overlap raises or
+    lowers its confidence, and a key whose values match nothing is dropped. Without
+    one, inferred keys rest on their names alone, and the assumptions say so.
+    """
     entity_name_by_table = _build_entity_name_map(schema)
     join_tables = {
         name for name, table in schema.tables.items() if _is_join_table(table)
@@ -348,7 +354,12 @@ def infer_baseline(schema: PhysicalSchema) -> dict[str, Any]:
         if not any(fk.enforced for fk in t.foreign_keys)
     }
     if unverified_tables and len(schema.tables) > 1:
-        inferred = [c for c in infer_foreign_keys(schema) if c.table in unverified_tables]
+        options = InferenceOptions(sample_overlap=True) if sampler is not None else None
+        inferred = [
+            c
+            for c in infer_foreign_keys(schema, options=options, sampler=sampler)
+            if c.table in unverified_tables
+        ]
         for cand in inferred:
             if cand.table in join_tables or cand.foreign_table not in entity_name_by_table:
                 continue
@@ -373,6 +384,10 @@ def infer_baseline(schema: PhysicalSchema) -> dict[str, Any]:
                 # missing ``enforced`` means the source vouches for the join,
                 # so defaulting it to True is always safe.
                 "enforced": False,
+                # Why it was proposed, as arango-schema-analyzer records it: the name
+                # rule, and the value overlap when values were sampled (#42).
+                "method": cand.method,
+                "evidence": list(cand.evidence),
             }
         if inferred:
             _add_pattern("inferred_foreign_keys")
@@ -386,9 +401,14 @@ def infer_baseline(schema: PhysicalSchema) -> dict[str, Any]:
                 )
             else:
                 reason = f"{len(unverified_tables)} table(s) declared no foreign keys"
+            checked = (
+                "and checked against sampled values"
+                if sampler is not None
+                else "without checking the data"
+            )
             assumptions.append(
                 f"{reason}; {len(inferred)} relationship(s) were inferred from "
-                f"naming heuristics (review)."
+                f"naming heuristics {checked} (review)."
             )
 
     return {

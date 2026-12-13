@@ -142,7 +142,12 @@
             "relationships": { "type": "array", "maxItems": 50000, "items": { "type": "object" } }
           }
         },
-        "keyOverlay": { "$ref": "#/$defs/KeyOverlay" }
+        "keyOverlay": { "$ref": "#/$defs/KeyOverlay" },
+        "sampleForeignKeyOverlap": {
+          "type": "boolean",
+          "default": false,
+          "description": "Relational: check each inferred foreign key against the data with the source's value sampler (#42). Overlap raises or lowers its confidence, and a key whose values match nothing is dropped. Off by default because it queries the source (Snowflake's sampler is governed by a query budget). Needs a live source: with input.physical the request fails with INVALID_REQUEST. Same name as arango-schema-analyzer's option for its attribute foreign keys."
+        }
       }
     },
 

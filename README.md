@@ -71,8 +71,12 @@ candidate parent, computed on samples, never bulk reads. Inferred keys carry a
 confidence score so downstream review can accept or reject them. Every live
 source has a value sampler: PostgreSQL, MySQL, SQL Server, Snowflake (cost-governed),
 Databricks, DuckDB, SQLite and CSV. dbt manifests and OSI documents hold no rows, so
-they have none. `analyze` does not sample yet: it proposes by name only, and
-sampling needs `infer_foreign_keys` with a sampler (#42).
+they have none. `analyze` proposes by name only unless asked to check: pass
+`--sample-overlap` on the CLI, `analysisOptions.sampleForeignKeyOverlap` in a tool
+request (the MCP `analyze` tool's `sample_foreign_key_overlap`), or
+`RelationalSchemaAnalyzer(value_sampler=create_value_sampler(...))` in Python. A key
+whose values match nothing is then dropped, and each inferred relationship records its
+`method` and `evidence`, value overlap included (#42).
 
 **"Do you use the source's own catalog?"** Yes — introspection *is* catalog
 reading: `INFORMATION_SCHEMA`/`SHOW` surfaces for tables, columns, types, and
