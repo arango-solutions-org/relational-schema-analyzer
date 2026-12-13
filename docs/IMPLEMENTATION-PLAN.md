@@ -931,8 +931,8 @@ Planned next:
        0.10.0.
      - [#39](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/39):
        the live-database job runs only after a merge, so it gates nothing. Run it on pull
-       requests too. Making it a required check is a repository setting, decided
-       separately.
+       requests too. Making it a required check needs branch protection on `main`, which
+       is off today; that is a separate decision.
      - [#3](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/3):
        the September tracking list. Its only open item is now #18; close it.
      - [#48](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/48):
@@ -974,7 +974,10 @@ Planned next:
      (comments and `CHECK` value lists in the conceptual schema and OWL),
      [#45](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/45)
      (DuckDB and SQLite hash the installed library's version into the fingerprint; fixing
-     it shifts DuckDB fingerprints once) and
+     it shifts DuckDB fingerprints once),
+     [#103](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/103)
+     (the CSV connector reads `\N` as text, so a nullable integer column is typed `text`;
+     found while fixing #47) and
      [#98](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/98)
      (observation tables keyed on an entity plus a period).
   5. **Tidy-up, any time.** The small items left in
