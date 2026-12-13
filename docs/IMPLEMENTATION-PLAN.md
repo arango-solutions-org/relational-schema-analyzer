@@ -809,6 +809,23 @@ projection — the whole core (Phases 0–5) landed together in the first releas
     and Turtle and R2RML are byte-identical. arango-schema-analyzer has the same fix
     (its PR #79). Open PR #49 (OWL import) needs one test updated when it rebases.
 
+- **v0.18.1** — **`\N` in a CSV file is a NULL, not a key.** A patch release. The analysis
+  bundle, and so every schema fingerprint, is unchanged; only CSV sampler results move.
+  - *CSV null marker* (#47, PR #105). PostgreSQL's text-format `COPY` and Snowflake's
+    default unload write NULL as `\N`. `CsvValueSampler` read it as a value, so a nullable
+    foreign-key column full of `\N` scored 0.0 overlap and the zero-overlap veto dropped a
+    valid key, and a column holding some `\N` scored below 1.0. The sampler now takes
+    `null_values` (default `("\N",)`, the same as r2g's CSV source; `()` keeps it as text)
+    and `create_value_sampler` passes a CSV source's `null_values` param through. r2g's
+    subclass keeps working, and its own `\N` filter becomes redundant. The CSV *connector*
+    has the same problem when it types columns; that changes fingerprints, so it is #103,
+    for a minor release.
+  - *README.* The sentence calling the Snowflake value sampler "tracked work" is gone (it
+    shipped in 0.10.0), and the README now says `analyze` does not sample yet (#42).
+  - *The live-database job runs on pull requests* (#39, PR #106), so a red job shows before
+    a merge. It is not yet a required check: `main` has no branch protection.
+  - *The open issues have a plan* (PR #104): "Open issues, in order" under "Planned next".
+
 - **v0.18.0** — **DuckDB and Databricks rows can be read.** A minor version because it adds
   public API. The analysis bundle, and so every schema fingerprint, is unchanged. This
   release takes the 0.18.0 number; the BigQuery target listed under "Planned next" moves
@@ -921,7 +938,9 @@ Planned next:
 - **Open issues, in order (planned 2026-12-12).** Every open issue was checked against
   `main` (`26cc6d9`) before it was placed here. Each step names the release it needs:
   anything that changes the bundle or a fingerprint needs a minor release.
-  1. **Quick fixes: patch release 0.18.1.**
+  1. **Quick fixes: patch release 0.18.1.** #47, the README sentence and #39's pull-request
+     trigger shipped in 0.18.1, and #3 is closed. Left: #39's required check (needs branch
+     protection on `main`) and #48.
      - [#47](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/47):
        the CSV sampler reads `\N` (how Postgres `COPY` and Snowflake unloads write NULL) as
        a value, so a valid nullable foreign key can be vetoed. Read it as NULL, as r2g's
