@@ -918,6 +918,80 @@ Planned next:
   [`PLAN-bigquery.md`](PLAN-bigquery.md)); live Docker introspection corpus (Pagila / Chinook /
   Northwind); the downstream `r2g` and `arango-ontoextract` integration PRs; shared contract
   package.
+- **Open issues, in order (planned 2026-12-12).** Every open issue was checked against
+  `main` (`26cc6d9`) before it was placed here. Each step names the release it needs:
+  anything that changes the bundle or a fingerprint needs a minor release.
+  1. **Quick fixes: patch release 0.18.1.**
+     - [#47](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/47):
+       the CSV sampler reads `\N` (how Postgres `COPY` and Snowflake unloads write NULL) as
+       a value, so a valid nullable foreign key can be vetoed. Read it as NULL, as r2g's
+       CSV source already does.
+     - [#42](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/42),
+       part 3: the README still calls the Snowflake sampler "tracked work". It shipped in
+       0.10.0.
+     - [#39](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/39):
+       the live-database job runs only after a merge, so it gates nothing. Run it on pull
+       requests too. Making it a required check needs branch protection on `main`, which
+       is off today; that is a separate decision.
+     - [#3](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/3):
+       the September tracking list. Its only open item is now #18; close it.
+     - [#48](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/48):
+       asks for RSA's CSI output, but RSA writes no CSI. r2g's `export-csi` does, and
+       r2g-arango#91 implements the request. Close or reword it with its author.
+  2. **Better foreign-key guesses: the next minor release.** Each change is measured on the
+     Chinook, Northwind and Pagila corpus before and after.
+     - Measure first
+       ([#27](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/27),
+       steps 1–2): load Pagila's data so its 22 primary keys can be checked, and make the
+       harness count a table it could not evaluate apart from a wrong answer.
+     - [#95](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/95):
+       a target found twice for one column takes two of its three suggestion slots.
+     - [#46](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/46):
+       self-references, accepted only when the name says so (`parent`, `manager`,
+       `reports_to`), never a column to itself, and with the column's own table left out of
+       the same-prefix step first (#82 review).
+     - [#42](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/42),
+       parts 1–2: an opt-in value check in `analyze` (CLI flag, tool-contract field, Python
+       argument), recorded in the bundle. A contract change, so ASA and AOE are told.
+     - [#27](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/27),
+       step 3: 61 of 62 proposals score exactly 0.85, right and wrong alike. Feed the score
+       the signals that already exist (exact or suffix match, competing targets, exact or
+       compatible types, overlap), then test each rule by switching it off.
+     - [#80](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/80)
+       waits for the four above: it finds keys from values alone, so it is the change most
+       likely to match by coincidence.
+  3. **Key discovery on every engine.**
+     [#18](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/18)
+     with [#59](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/59)
+     item 4: share Postgres's and Snowflake's query budget and key-probe queries, then add
+     key discovery to MySQL and SQL Server first, then Databricks, DuckDB, SQLite and CSV.
+     Each needs a live run; SQL Server is never run in CI. This is what lets CDF replace its
+     hand-written CRM key file. #59 item 3 (Postgres reusing DuckDB's SQL) saves about as
+     much code as it adds; close it.
+  4. **Shared-output changes, in one coordinated minor release** after ASA and AOE agree on
+     the shape:
+     [#41](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/41)
+     (comments and `CHECK` value lists in the conceptual schema and OWL),
+     [#45](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/45)
+     (DuckDB and SQLite hash the installed library's version into the fingerprint; fixing
+     it shifts DuckDB fingerprints once),
+     [#103](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/103)
+     (the CSV connector reads `\N` as text, so a nullable integer column is typed `text`;
+     found while fixing #47) and
+     [#98](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/98)
+     (observation tables keyed on an entity plus a period).
+  5. **Tidy-up, any time.** The small items left in
+     [#58](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/58)'s
+     last comment, as one pull request with byte-identical output.
+  6. **Research, not scheduled.**
+     [#28](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/28),
+     [#29](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/29),
+     [#26](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/26) and
+     [#14](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/14) each
+     need step 2's measurement first.
+
+  BigQuery keeps its 0.19.0 target only if it ships before steps 2 and 4; otherwise it moves
+  again.
 - **Deferred findings, recorded so they survive the session that found them.** All came
   from reading [HelixDB/helix-foundry](https://github.com/HelixDB/helix-foundry) (October
   2026), which solves the same inference problem with the data already copied onto the
