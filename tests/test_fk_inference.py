@@ -559,10 +559,10 @@ class TestKeyNameCaseForms:
         found = {(c.foreign_table, c.foreign_columns[0]) for c in infer_foreign_keys(s) if c.table == "orders"}
         assert found == {("Users", "UserId"), ("user", "id"), ("user_profile", "user_id")}
 
-    def test_key_name_repeats_from_main_are_left_as_they_are(self):
-        # Records main's behaviour, deliberately unchanged by #93: an exact-name repeat
-        # (`customers.customer_id` by name and by key name) still takes a slot, so
-        # `customer_stats` is lost. #95 is the fix; update this test there.
+    def test_a_target_found_by_name_and_by_key_name_takes_one_slot(self):
+        # #95: `customers.customer_id` is found by name (0.85) and again by key name
+        # (0.65). The repeat used to take the third slot and push out `customer_stats`,
+        # then was merged away, so the column showed two suggestions, not three.
         s = _schema(
             _tbl("customers", [("customer_id", "integer", False, True)], pk=["customer_id"]),
             _tbl("customer_profile", [("customer_id", "integer", False, True)], pk=["customer_id"]),
@@ -570,7 +570,20 @@ class TestKeyNameCaseForms:
             _tbl("orders", [_INT_PK, ("customer_id", "integer", False, False)], pk=["id"]),
         )
         found = {c.foreign_table for c in infer_foreign_keys(s) if c.table == "orders"}
-        assert found == {"customers", "customer_profile"}
+        assert found == {"customers", "customer_profile", "customer_stats"}
+
+    def test_merging_a_repeat_keeps_the_higher_score(self):
+        # `customerid` is found by the no-underscore pattern (base 0.45) and by key name
+        # (0.55). The key-name repeat is the stronger one, and the merge must keep it,
+        # as the final dedupe always did.
+        s = _schema(
+            _tbl("customer", [("customerid", "integer", False, True)], pk=["customerid"]),
+            _tbl("orders", [_INT_PK, ("customerid", "integer", False, False)], pk=["id"]),
+        )
+        (only,) = [c for c in infer_foreign_keys(s) if c.table == "orders"]
+        assert only.foreign_table == "customer"
+        assert only.method == "pk_name_match"
+        assert only.confidence == pytest.approx(0.65)
 
     def test_the_copy_rule_applies_to_the_combined_matches(self):
         s = _schema(
