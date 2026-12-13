@@ -327,3 +327,77 @@ class TestTheRunnerReportsWhatMoved:
 
         moved = compare(self._run(), self._run(missed=["a(x) -> b(y)"]))
         assert not any(" ALL:" in line for line in moved)
+
+    def test_a_proposal_from_a_view_is_reported_apart_from_a_wrong_one(self):
+        from tests.corpus_run import compare
+
+        moved = compare(self._run(), {**self._run(), "names": {"chinook": {
+            **self._run()["names"]["chinook"], "unchecked": ["v(x) -> b(y)"]}}})
+        assert moved == ["[names] chinook: new proposal from a view: v(x) -> b(y)"]
+
+
+def _schema_with_an_undeclared_key_and_a_view() -> PhysicalSchema:
+    """``orders.customer_id`` is a real key the dump forgot; ``customer_info`` is a view."""
+    s = _schema_with_one_declared_fk()
+    s.tables["orders"].foreign_keys = []
+    s.tables["customer_info"] = Table(
+        name="customer_info", columns=[_col("customer_id")], is_view=True
+    )
+    return s
+
+
+class TestKeysNoDumpCanDeclare:
+    """Two kinds of proposal used to score as wrong though neither was (#27 step 3)."""
+
+    def test_a_key_the_dump_forgot_counts_once_supplied(self):
+        s = _schema_with_an_undeclared_key_and_a_view()
+        forgotten = ("orders", ("customer_id",), "customer", ("customer_id",))
+        before = score_fk_inference(s, corpus="t")
+        after = score_fk_inference(s, corpus="t", undeclared=[forgotten])
+        assert forgotten in before.spurious
+        assert (after.expected, after.correct, after.spurious) == (1, 1, set())
+
+    def test_a_proposal_from_a_view_is_unchecked_not_wrong(self):
+        score = score_fk_inference(_schema_with_an_undeclared_key_and_a_view(), corpus="t")
+        view_ref = ("customer_info", ("customer_id",), "customer", ("customer_id",))
+        assert view_ref in score.unchecked
+        assert view_ref not in score.spurious
+        assert score.proposed == 1  # orders' proposal only
+
+    def test_pooling_keeps_unchecked_proposals(self):
+        score = score_fk_inference(_schema_with_an_undeclared_key_and_a_view(), corpus="t")
+        assert total([score]).unchecked == score.unchecked
+
+    def test_each_proposal_keeps_its_score_split_by_right_and_wrong(self):
+        from tests.corpus_run import _by_score
+
+        score = score_fk_inference(_schema_with_one_declared_fk(), corpus="t")
+        assert _by_score(score) == {"right": {"0.85": 1}, "wrong": {}}
+
+
+class TestTheRunnerReadsMoreThanPostgres:
+    def test_a_key_written_by_the_report_reads_back(self):
+        from tests.corpus_run import _items, _parse_ref
+
+        ref = ("payment", ("a", "b"), "rental", ("x", "y"))
+        assert _parse_ref(_items({ref})[0]) == ref
+
+    def test_sqlite_files_are_found_one_folder_deep(self, tmp_path):
+        from tests.corpus_run import sources
+
+        (tmp_path / "top.sqlite").touch()
+        (tmp_path / "bird").mkdir()
+        (tmp_path / "bird" / "formula_1.sqlite").touch()
+        (tmp_path / "bird" / "notes.txt").touch()
+        assert sources(None, tmp_path) == [
+            ("formula_1", "sqlite", str(tmp_path / "bird" / "formula_1.sqlite")),
+            ("top", "sqlite", str(tmp_path / "top.sqlite")),
+        ]
+
+    def test_postgres_gives_the_three_corpora(self):
+        from tests.corpus_run import sources
+
+        assert [s[0] for s in sources("postgresql://u@h:1", None)] == [
+            "chinook", "northwind", "pagila"
+        ]
+        assert sources("postgresql://u@h:1/", None)[0][2] == "postgresql://u@h:1/chinook"

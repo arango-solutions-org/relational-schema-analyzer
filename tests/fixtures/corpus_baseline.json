@@ -1,6 +1,10 @@
 {
   "keys": {
     "ALL": {
+      "by_score": {
+        "right": {},
+        "wrong": {}
+      },
       "correct": 36,
       "declined": {
         "northwind.customer_customer_demo": "empty table",
@@ -31,9 +35,14 @@
         "payment_p2022_05(payment_id)",
         "payment_p2022_06(payment_id)",
         "payment_p2022_07(payment_id)"
-      ]
+      ],
+      "unchecked": []
     },
     "chinook": {
+      "by_score": {
+        "right": {},
+        "wrong": {}
+      },
       "correct": 11,
       "declined": {},
       "expected": 11,
@@ -41,9 +50,14 @@
       "precision": 1.0,
       "proposed": 11,
       "recall": 1.0,
-      "spurious": []
+      "spurious": [],
+      "unchecked": []
     },
     "northwind": {
+      "by_score": {
+        "right": {},
+        "wrong": {}
+      },
       "correct": 11,
       "declined": {
         "customer_customer_demo": "empty table",
@@ -58,9 +72,14 @@
       "recall": 0.9166666666666666,
       "spurious": [
         "employee_territories(territory_id)"
-      ]
+      ],
+      "unchecked": []
     },
     "pagila": {
+      "by_score": {
+        "right": {},
+        "wrong": {}
+      },
       "correct": 14,
       "declined": {},
       "expected": 22,
@@ -86,30 +105,44 @@
         "payment_p2022_05(payment_id)",
         "payment_p2022_06(payment_id)",
         "payment_p2022_07(payment_id)"
-      ]
+      ],
+      "unchecked": []
     }
   },
   "names": {
     "ALL": {
-      "correct": 60,
+      "by_score": {
+        "right": {
+          "0.65": 1,
+          "0.80": 2,
+          "0.85": 60
+        },
+        "wrong": {}
+      },
+      "correct": 63,
       "declined": {},
-      "expected": 63,
+      "expected": 66,
       "missed": [
         "customer(support_rep_id) -> employee(employee_id)",
         "film(original_language_id) -> language(language_id)",
         "orders(ship_via) -> shippers(shipper_id)"
       ],
-      "precision": 0.9375,
-      "proposed": 64,
-      "recall": 0.9523809523809523,
-      "spurious": [
-        "actor_info(actor_id) -> actor(actor_id)",
-        "payment_p2022_07(customer_id) -> customer(customer_id)",
-        "payment_p2022_07(rental_id) -> rental(rental_id)",
-        "payment_p2022_07(staff_id) -> staff(staff_id)"
+      "precision": 1.0,
+      "proposed": 63,
+      "recall": 0.9545454545454546,
+      "spurious": [],
+      "unchecked": [
+        "actor_info(actor_id) -> actor(actor_id)"
       ]
     },
     "chinook": {
+      "by_score": {
+        "right": {
+          "0.80": 1,
+          "0.85": 9
+        },
+        "wrong": {}
+      },
       "correct": 10,
       "declined": {},
       "expected": 11,
@@ -119,9 +152,18 @@
       "precision": 1.0,
       "proposed": 10,
       "recall": 0.9090909090909091,
-      "spurious": []
+      "spurious": [],
+      "unchecked": []
     },
     "northwind": {
+      "by_score": {
+        "right": {
+          "0.65": 1,
+          "0.80": 1,
+          "0.85": 10
+        },
+        "wrong": {}
+      },
       "correct": 12,
       "declined": {},
       "expected": 13,
@@ -131,47 +173,66 @@
       "precision": 1.0,
       "proposed": 12,
       "recall": 0.9230769230769231,
-      "spurious": []
+      "spurious": [],
+      "unchecked": []
     },
     "pagila": {
-      "correct": 38,
+      "by_score": {
+        "right": {
+          "0.85": 41
+        },
+        "wrong": {}
+      },
+      "correct": 41,
       "declined": {},
-      "expected": 39,
+      "expected": 42,
       "missed": [
         "film(original_language_id) -> language(language_id)"
       ],
-      "precision": 0.9047619047619048,
-      "proposed": 42,
-      "recall": 0.9743589743589743,
-      "spurious": [
-        "actor_info(actor_id) -> actor(actor_id)",
-        "payment_p2022_07(customer_id) -> customer(customer_id)",
-        "payment_p2022_07(rental_id) -> rental(rental_id)",
-        "payment_p2022_07(staff_id) -> staff(staff_id)"
+      "precision": 1.0,
+      "proposed": 41,
+      "recall": 0.9761904761904762,
+      "spurious": [],
+      "unchecked": [
+        "actor_info(actor_id) -> actor(actor_id)"
       ]
     }
   },
   "sampled": {
     "ALL": {
-      "correct": 60,
+      "by_score": {
+        "right": {
+          "0.65": 1,
+          "0.85": 1,
+          "0.95": 2,
+          "1.00": 59
+        },
+        "wrong": {}
+      },
+      "correct": 63,
       "declined": {},
-      "expected": 63,
+      "expected": 66,
       "missed": [
         "customer(support_rep_id) -> employee(employee_id)",
         "film(original_language_id) -> language(language_id)",
         "orders(ship_via) -> shippers(shipper_id)"
       ],
-      "precision": 0.9375,
-      "proposed": 64,
-      "recall": 0.9523809523809523,
-      "spurious": [
-        "actor_info(actor_id) -> actor(actor_id)",
-        "payment_p2022_07(customer_id) -> customer(customer_id)",
-        "payment_p2022_07(rental_id) -> rental(rental_id)",
-        "payment_p2022_07(staff_id) -> staff(staff_id)"
+      "precision": 1.0,
+      "proposed": 63,
+      "recall": 0.9545454545454546,
+      "spurious": [],
+      "unchecked": [
+        "actor_info(actor_id) -> actor(actor_id)"
       ]
     },
     "chinook": {
+      "by_score": {
+        "right": {
+          "0.95": 1,
+          "1.00": 9
+        },
+        "wrong": {}
+      },
       "correct": 10,
       "declined": {},
       "expected": 11,
@@ -181,9 +242,19 @@
       "precision": 1.0,
       "proposed": 10,
       "recall": 0.9090909090909091,
-      "spurious": []
+      "spurious": [],
+      "unchecked": []
     },
     "northwind": {
+      "by_score": {
+        "right": {
+          "0.65": 1,
+          "0.85": 1,
+          "0.95": 1,
+          "1.00": 9
+        },
+        "wrong": {}
+      },
       "correct": 12,
       "declined": {},
       "expected": 13,
@@ -193,23 +264,28 @@
       "precision": 1.0,
       "proposed": 12,
       "recall": 0.9230769230769231,
-      "spurious": []
+      "spurious": [],
+      "unchecked": []
     },
     "pagila": {
-      "correct": 38,
+      "by_score": {
+        "right": {
+          "1.00": 41
+        },
+        "wrong": {}
+      },
+      "correct": 41,
       "declined": {},
-      "expected": 39,
+      "expected": 42,
       "missed": [
         "film(original_language_id) -> language(language_id)"
       ],
-      "precision": 0.9047619047619048,
-      "proposed": 42,
-      "recall": 0.9743589743589743,
-      "spurious": [
-        "actor_info(actor_id) -> actor(actor_id)",
-        "payment_p2022_07(customer_id) -> customer(customer_id)",
-        "payment_p2022_07(rental_id) -> rental(rental_id)",
-        "payment_p2022_07(staff_id) -> staff(staff_id)"
+      "precision": 1.0,
+      "proposed": 41,
+      "recall": 0.9761904761904762,
+      "spurious": [],
+      "unchecked": [
+        "actor_info(actor_id) -> actor(actor_id)"
       ]
     }
   }

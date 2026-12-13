@@ -45,7 +45,11 @@ patterns:
    (``order_sku`` → ``orders.sku``).
 4. Direct PK-name match across tables for non-generic PK names
    (``sku`` in one table and ``sku`` as PK of another; we never match
-   bare ``id``).
+   bare ``id``). A descriptive name (``url``, ``name``, ``email``, as key
+   profiling defines it) is matched this way only when values will be checked
+   (#27): on the BIRD benchmark's databases, ``url`` and ``name`` matched to another
+   table's unique ``url`` or ``name`` were 19 of 22 wrong proposals from names alone,
+   and zero overlap rejects every one of them when values are sampled.
 5. A self-reference, on the name only (#46): ``reports_to``, ``parent_id`` or
    ``parent_category_id`` in ``category`` point at the table's own primary key, and
    ``manager_id`` / ``supervisor_id`` do so in a table of people (``employees``, not
@@ -112,6 +116,7 @@ from typing import Any, Callable, Literal, Optional, Sequence, TypeVar, cast
 
 from pydantic import BaseModel, Field
 
+from .key_profiling import _DESCRIPTIVE, _id_like
 from .log import get_logger
 from .quoting import quote_ansi, quote_backtick, quote_bracket
 from .redact import connection_error, redact, secrets_in
@@ -347,6 +352,7 @@ def infer_foreign_keys(
     key_index = _build_candidate_key_index(schema)
     declared_index = _build_declared_fk_index(schema)
 
+    checks_values = sampler is not None and opts.sample_overlap is not False
     single: list[InferredForeignKey] = []
     for table_name, table in schema.tables.items():
         pk_set = set(table.primary_key)
@@ -365,6 +371,7 @@ def infer_foreign_keys(
                     col,
                     key_index,
                     opts,
+                    checks_values=checks_values,
                 )
             )
 
@@ -546,8 +553,14 @@ def _candidates_for_column(
     col: Column,
     key_index: dict[str, list[tuple[str, str, bool]]],
     opts: InferenceOptions,
+    *,
+    checks_values: bool = False,
 ) -> list[InferredForeignKey]:
-    """Produce single-column FK candidates that column ``col`` could be."""
+    """Produce single-column FK candidates that column ``col`` could be.
+
+    ``checks_values`` says value overlap will be sampled afterwards, so a candidate the
+    name supports only weakly can be left for the data to decide.
+    """
     candidates: list[InferredForeignKey] = []
     local_lower = col.name.lower()
 
@@ -604,7 +617,12 @@ def _candidates_for_column(
         found |= found_in_reading
 
     # Pattern 4: the column name is itself a candidate key elsewhere (non-generic).
-    if local_lower not in opts.generic_pk_names:
+    # A descriptive column (`url`, `name`) shares its name with another table's unique
+    # column by accident far more often than it refers to it, so from names alone it is
+    # not matched (#27). Values decide when they are sampled: a real natural key such as
+    # `subscriptions.email -> users.email` overlaps, an accidental one does not.
+    descriptive = bool(_DESCRIPTIVE.search(col.name)) and not _id_like(col.name)
+    if local_lower not in opts.generic_pk_names and (checks_values or not descriptive):
         # #93: also by the column's snake_case form, so `ProductSku` finds a
         # `product_sku` key. The lower-cased lookup comes first and is unchanged, so no
         # existing match moves; the second only adds keys the first did not find.

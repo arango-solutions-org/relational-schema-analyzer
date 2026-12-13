@@ -1938,3 +1938,73 @@ class TestSelfReferences:
         child = _tbl("payment_p1", [_INT_PK, ("payment_id", "integer", True, False)], pk=["id"])
         child.partition_of = "payment"
         assert self._refs(_schema(parent, child)) == set()
+
+
+class TestDescriptiveNamesNeedValues:
+    """A ``url`` or ``name`` column that shares its name with another table's unique
+    column is not a reference on that evidence alone (#27 step 3).
+
+    On the BIRD benchmark's 11 databases these were 19 of the 22 wrong proposals made
+    from names alone (``circuits.url -> races.url``, ``Country.name -> League.name``),
+    and value overlap rejected every one. So: names alone do not propose them, and a
+    value check decides when one runs.
+    """
+
+    @staticmethod
+    def _two(col: str, data_type: str = "text") -> Schema:
+        def table(name: str) -> Table:
+            t = _tbl(
+                name,
+                [("id", "integer", False, True), (col, data_type, False, False)],
+                pk=["id"],
+            )
+            t.unique_constraints = [[col]]
+            return t
+
+        return _schema(table("circuits"), table("races"))
+
+    def test_a_shared_url_is_not_proposed_from_names_alone(self):
+        assert infer_foreign_keys(self._two("url")) == []
+
+    @pytest.mark.parametrize("col", ["name", "email", "title", "phone", "home_address"])
+    def test_other_descriptive_names_are_not_either(self, col):
+        assert infer_foreign_keys(self._two(col)) == []
+
+    def test_an_identifier_shaped_name_is_still_matched(self):
+        # `player_api_id` matched `Player.player_api_id` (UNIQUE) on BIRD, and was right.
+        out = infer_foreign_keys(self._two("player_api_id", "integer"))
+        assert {(c.table, c.foreign_table, c.method) for c in out} == {
+            ("circuits", "races", "pk_name_match"),
+            ("races", "circuits", "pk_name_match"),
+        }
+
+    def test_a_descriptive_word_inside_an_identifier_is_still_matched(self):
+        # `_DESCRIPTIVE` finds "name" in `name_code`, but the name is an identifier.
+        assert len(infer_foreign_keys(self._two("name_code"))) == 2
+
+    def test_with_a_value_check_the_overlap_decides(self):
+        # A natural key such as `subscriptions.email -> users.email` overlaps and is kept.
+        overlapping = infer_foreign_keys(
+            self._two("email"),
+            options=InferenceOptions(sample_overlap=True),
+            sampler=lambda *a: 1.0,
+        )
+        assert {(c.table, c.foreign_table) for c in overlapping} == {
+            ("circuits", "races"),
+            ("races", "circuits"),
+        }
+        # An accidental one does not overlap, and zero overlap vetoes it.
+        disjoint = infer_foreign_keys(
+            self._two("url"),
+            options=InferenceOptions(sample_overlap=True),
+            sampler=lambda *a: 0.0,
+        )
+        assert disjoint == []
+
+    def test_a_sampler_switched_off_counts_as_no_value_check(self):
+        out = infer_foreign_keys(
+            self._two("url"),
+            options=InferenceOptions(sample_overlap=False),
+            sampler=lambda *a: 1.0,
+        )
+        assert out == []
