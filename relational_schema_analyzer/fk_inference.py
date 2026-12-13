@@ -630,8 +630,18 @@ def _candidates_for_column(
             if cand is not None:
                 candidates.append(cand)
 
-    # Trim to top-N per column.
-    candidates.sort(key=lambda c: c.confidence, reverse=True)
+    # One slot per target table (#95), then trim to top-N per column. A target found by
+    # a name pattern and again by key name (`orders.customer_id` -> `customers`) appeared
+    # twice here, and the repeat could take the last slot from a different suggestion;
+    # `_dedupe` merged it away only after the cut, so nothing replaced it. Merging first,
+    # by the same rule `_dedupe` uses (the higher confidence wins, the earlier on a tie),
+    # changes no score: the repeat's confidence is the one `_dedupe` would have kept.
+    best: dict[str, InferredForeignKey] = {}
+    for cand in candidates:
+        prior = best.get(cand.foreign_table)
+        if prior is None or cand.confidence > prior.confidence:
+            best[cand.foreign_table] = cand
+    candidates = sorted(best.values(), key=lambda c: c.confidence, reverse=True)
     return candidates[: opts.max_candidates_per_column]
 
 
