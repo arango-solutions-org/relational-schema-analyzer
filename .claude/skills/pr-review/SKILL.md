@@ -57,10 +57,10 @@ Re-run before you post.
   `docs/IMPLEMENTATION-PLAN.md` plus the release commit message.
 - **Releases** (`docs/RELEASING.md`): a `v*` tag push publishes, and only the
   ArthurKeen copy publishes. Version numbers are planned: BigQuery's target is
-  under "Planned next" in `docs/IMPLEMENTATION-PLAN.md` (**0.19.0** as of 0.18.0;
+  under "Planned next" in `docs/IMPLEMENTATION-PLAN.md` (**0.20.0** as of 0.19.0;
   `docs/PLAN-bigquery.md` keeps the history). Never push a tag as part of a review.
-- **Downstream.** r2g pins RSA to a minor-version band (`>=0.17.0,<0.18.0` as
-  of r2g #151; check r2g's `pyproject.toml`) and
+- **Downstream.** r2g pins RSA to a minor-version band (`>=0.17.0,<0.19.0` as
+  of 0.19.0's release; check r2g's `pyproject.toml`) and
   `r2g.fk_inference` re-exports RSA's, so a patch release reaches r2g with no PR.
   arango-schema-analyzer's `fk_inference.py` is a hand port of RSA's (divergences
   marked `ARANGO:`), so an inference-core change needs porting there.

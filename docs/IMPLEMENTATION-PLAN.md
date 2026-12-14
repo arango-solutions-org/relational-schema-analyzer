@@ -809,6 +809,39 @@ projection — the whole core (Phases 0–5) landed together in the first releas
     and Turtle and R2RML are byte-identical. arango-schema-analyzer has the same fix
     (its PR #79). Open PR #49 (OWL import) needs one test updated when it rebases.
 
+- **v0.19.0** — **better foreign-key guesses, measured.** A minor version because it adds
+  public API and changes which keys inference proposes. Every schema fingerprint is
+  unchanged (it hashes the schema as read, before inference); the analysis bundle changes
+  where inference proposes different keys. r2g and AOE pin `<0.19.0`, so neither moves
+  until it widens its range. Step 2 of "Open issues, in order"; each change was measured on
+  Chinook, Northwind and Pagila, and from #27 on also on the BIRD benchmark's 11 dev
+  databases.
+  - *`analyze` can check inferred keys against the data* (#42, PR #110):
+    `--sample-overlap` on the CLI, `analysisOptions.sampleForeignKeyOverlap` in a tool
+    request, `sample_foreign_key_overlap` on the MCP tool,
+    `RelationalSchemaAnalyzer(value_sampler=...)` in Python. Each inferred relationship
+    records its `method` and `evidence`. A tool-contract addition.
+  - *Self-references* (#46, PR #109): `reports_to`, `parent_id`, and `manager_id` in a
+    table of people, on the name alone (method `self_reference`).
+  - *Keys named for their role* (#80, PR #115): `original_language_id` → `language`,
+    `OwnerUserId` → `users`, `home_team_api_id` → `Team.team_api_id` (method `role_name`).
+    Opt-in, a value search for keys whose name says nothing about their target
+    (`InferenceOptions(search_by_values=True)`, method `value_overlap`); off by default
+    and not in `analyze` until #114 measures it on schemas it was not tuned on.
+  - *Descriptive names need a value check* (#27 step 3, PR #113): `circuits.url` is no
+    longer proposed as a reference to `races.url` from names alone.
+  - *One suggestion slot per target* (#95, PR #108).
+  - *Measured* (PR #107, #113): `tests/corpus_run.py` runs the corpus against live
+    databases (and `--sqlite` folders), names every key that moved, and prints right and
+    wrong proposals by score. Corpus from names: precision 0.935 → 1.000, recall
+    0.921 → 0.970 (counting the four keys Pagila's dump forgets, and a view's proposal
+    apart). BIRD from names: precision 0.731 → 0.971, recall 0.528 → 0.624; with value
+    sampling and the search: 0.991 and 0.963.
+  - *Branch protection on `main`*: both lint jobs and the live-database job are required.
+  - Follow-ups: #111 (composite scores), #112 (constants that measured as inert), #114;
+    arango-schema-analyzer#113 ports the four inference changes.
+  Verified: pytest 1660 passed, 37 skipped; ruff clean; mypy clean.
+
 - **v0.18.1** — **`\N` in a CSV file is a NULL, not a key.** A patch release. The analysis
   bundle, and so every schema fingerprint, is unchanged; only CSV sampler results move.
   - *CSV null marker* (#47, PR #105). PostgreSQL's text-format `COPY` and Snowflake's
@@ -924,7 +957,8 @@ Planned next:
   `mcp.server.fastmcp` in favour of a new `MCPServer` API (FastMCP moved to its own package).
   `mcp_server.py` targets the 1.x FastMCP API. Porting it is a contained piece of work; until
   then the pin is what keeps the extra installable.
-- **v0.19.0 (target; was v0.18.0 until the DuckDB and Databricks sessions release took that
+- **v0.20.0 (target; was v0.19.0 until the foreign-key guesses release took that one,
+  v0.18.0 until the DuckDB and Databricks sessions release took that
   one, v0.17.0 until the OWL import release took that one, v0.16.0 until
   the credential-masking release took that one, v0.15.0
   until the probe and JSON-LD release took that one, v0.14.0
@@ -957,7 +991,7 @@ Planned next:
      - [#48](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/48):
        asks for RSA's CSI output, but RSA writes no CSI. r2g's `export-csi` does, and
        r2g-arango#91 implements the request. Close or reword it with its author.
-  2. **Better foreign-key guesses: the next minor release.** Each change is measured on the
+  2. **Better foreign-key guesses: released in 0.19.0.** Each change is measured on the
      Chinook, Northwind and Pagila corpus before and after.
      - Measure first
        ([#27](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/27),
@@ -1061,8 +1095,8 @@ Planned next:
      [#14](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/14) each
      need step 2's measurement first.
 
-  BigQuery keeps its 0.19.0 target only if it ships before steps 2 and 4; otherwise it moves
-  again.
+  Step 2 took 0.19.0, so BigQuery's target is now 0.20.0; it keeps that only if it ships
+  before step 4.
 - **Deferred findings, recorded so they survive the session that found them.** All came
   from reading [HelixDB/helix-foundry](https://github.com/HelixDB/helix-foundry) (October
   2026), which solves the same inference problem with the data already copied onto the
