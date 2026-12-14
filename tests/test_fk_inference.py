@@ -2008,3 +2008,194 @@ class TestDescriptiveNamesNeedValues:
             sampler=lambda *a: 1.0,
         )
         assert out == []
+
+
+class TestRoleNamedKeys:
+    """A key named for its role before the thing it points at (#80)."""
+
+    @staticmethod
+    def _keyed(name: str, key: str = "id", *, unique: str | None = None) -> Table:
+        cols = [(key, "integer", False, True)]
+        if unique:
+            cols.append((unique, "integer", False, False))
+        t = _tbl(name, cols, pk=[key])
+        if unique:
+            t.unique_constraints = [[unique]]
+        return t
+
+    @staticmethod
+    def _with(table: str, col: str) -> Table:
+        return _tbl(table, [("id", "integer", False, True), (col, "integer", True, False)], pk=["id"])
+
+    def test_a_role_word_before_the_table_name(self):
+        (fk,) = infer_foreign_keys(
+            _schema(self._keyed("language", "language_id"), self._with("film", "original_language_id"))
+        )
+        assert (fk.foreign_table, fk.foreign_columns, fk.method) == ("language", ["language_id"], "role_name")
+        assert fk.confidence == pytest.approx(0.7)  # 0.6, plus identical types
+        assert "removing role word(s) 'original_'" in fk.evidence[0]
+
+    def test_camel_case_and_several_role_words(self):
+        (fk,) = infer_foreign_keys(_schema(self._keyed("users"), self._with("posts", "LastEditorUserId")))
+        assert (fk.foreign_table, fk.method) == ("users", "role_name")
+        assert "'last_editor_'" in fk.evidence[0]
+
+    def test_a_name_ending_in_another_tables_key(self):
+        (fk,) = infer_foreign_keys(
+            _schema(self._keyed("Team", unique="team_api_id"), self._with("Match", "home_team_api_id"))
+        )
+        assert (fk.foreign_table, fk.foreign_columns, fk.method) == ("Team", ["team_api_id"], "role_name")
+        assert "UNIQUE column 'team_api_id'" in fk.evidence[0]
+
+    def test_a_descriptive_key_name_is_not_read_as_a_role(self):
+        league = _tbl("League", [("id", "integer", False, True), ("name", "text", False, False)], pk=["id"])
+        league.unique_constraints = [["name"]]
+        player = _tbl("Player", [("id", "integer", False, True), ("player_name", "text", True, False)], pk=["id"])
+        assert infer_foreign_keys(_schema(league, player)) == []
+
+    def test_an_ordinal_is_a_role(self):
+        (fk,) = infer_foreign_keys(_schema(self._keyed("atom", "atom_id"), self._with("connected", "atom_id2")))
+        assert (fk.foreign_table, fk.method) == ("atom", "role_name")
+        assert "ordinal '2'" in fk.evidence[0]
+
+    def test_an_exact_name_still_wins_and_is_not_relabelled(self):
+        (fk,) = infer_foreign_keys(_schema(self._keyed("customer"), self._with("orders", "customer_id")))
+        assert fk.method == "name_suffix"
+
+    def test_a_name_with_no_table_in_it_finds_nothing(self):
+        assert infer_foreign_keys(_schema(self._keyed("users"), self._with("posts", "origin_planet_id"))) == []
+
+    def test_its_own_table_is_never_the_target(self):
+        assert infer_foreign_keys(_schema(self._with("employees", "backup_employees_id"))) == []
+
+
+class _Overlaps:
+    """A sampler answering from a table of overlaps; anything unlisted overlaps 0.0."""
+
+    def __init__(self, overlaps: dict[tuple[str, str, str, str], float | None] | None = None):
+        self.overlaps = overlaps or {}
+        self.calls: list[tuple[str, str, str, str]] = []
+
+    def __call__(self, t, c, ft, fc):
+        self.calls.append((t, c, ft, fc))
+        return self.overlaps.get((t, c, ft, fc), 0.0)
+
+
+class TestValueSearch:
+    """Keys the name says nothing about, found by which key holds the values (#80)."""
+
+    SEARCH = InferenceOptions(sample_overlap=True, search_by_values=True)
+
+    @staticmethod
+    def _crm(col: str = "support_rep", data_type: str = "integer") -> Schema:
+        return _schema(
+            _tbl("employee", [("employee_id", "integer", False, True)], pk=["employee_id"]),
+            _tbl("invoice", [("invoice_id", "integer", False, True)], pk=["invoice_id"]),
+            _tbl("customer", [("customer_id", "integer", False, True), (col, data_type, True, False)],
+                 pk=["customer_id"]),
+        )
+
+    def test_one_key_holding_the_values_is_proposed(self):
+        sampler = _Overlaps({("customer", "support_rep", "employee", "employee_id"): 1.0})
+        (fk,) = infer_foreign_keys(self._crm(), options=self.SEARCH, sampler=sampler)
+        assert (fk.table, fk.columns, fk.foreign_table, fk.foreign_columns) == (
+            "customer", ["support_rep"], "employee", ["employee_id"])
+        assert (fk.method, fk.confidence) == ("value_overlap", 0.5)
+        assert fk.evidence[0].startswith("found by values, not by name: 1.00 of sampled values")
+
+    def test_two_keys_holding_the_values_propose_nothing(self):
+        sampler = _Overlaps({
+            ("customer", "support_rep", "employee", "employee_id"): 1.0,
+            ("customer", "support_rep", "invoice", "invoice_id"): 0.95,
+        })
+        assert infer_foreign_keys(self._crm(), options=self.SEARCH, sampler=sampler) == []
+
+    def test_below_ninety_percent_is_not_holding_them(self):
+        sampler = _Overlaps({("customer", "support_rep", "employee", "employee_id"): 0.85})
+        assert infer_foreign_keys(self._crm(), options=self.SEARCH, sampler=sampler) == []
+
+    def test_off_by_default(self):
+        sampler = _Overlaps({("customer", "support_rep", "employee", "employee_id"): 1.0})
+        assert infer_foreign_keys(self._crm(), options=InferenceOptions(sample_overlap=True), sampler=sampler) == []
+        assert sampler.calls == []
+
+    def test_without_a_sampler_nothing_is_searched(self):
+        assert infer_foreign_keys(self._crm(), options=self.SEARCH) == []
+
+    def test_a_column_a_name_rule_reached_is_not_searched(self):
+        schema = self._crm("employee_id")
+        sampler = _Overlaps({("customer", "employee_id", "employee", "employee_id"): 1.0})
+        (fk,) = infer_foreign_keys(schema, options=self.SEARCH, sampler=sampler)
+        assert fk.method == "name_suffix"
+        assert sampler.calls == [("customer", "employee_id", "employee", "employee_id")]
+
+    @pytest.mark.parametrize("col, data_type", [
+        ("view_count", "integer"),     # a measure
+        ("amount", "integer"),
+        ("homepage_url", "text"),      # descriptive
+        ("label", "text"),             # a label
+        ("support_rep", "real"),       # floating point
+        ("support_rep", "date"),
+        ("support_rep", "boolean"),
+    ])
+    def test_columns_that_are_not_references_are_left_alone(self, col, data_type):
+        sampler = _Overlaps({("customer", col, "employee", "employee_id"): 1.0})
+        assert infer_foreign_keys(self._crm(col, data_type), options=self.SEARCH, sampler=sampler) == []
+        assert sampler.calls == []
+
+    def test_a_column_named_for_its_own_table_is_its_own_identifier(self):
+        # `Team.team_fifa_api_id` sat inside `Player_Attributes.id` by coincidence.
+        sampler = _Overlaps({("customer", "customer_fifa_code", "employee", "employee_id"): 1.0})
+        assert infer_foreign_keys(self._crm("customer_fifa_code"), options=self.SEARCH, sampler=sampler) == []
+
+    def test_a_target_the_name_contradicts_is_not_proposed(self):
+        # `home_invoice_1` names `invoice`; its values landing in `employee` are chance.
+        sampler = _Overlaps({("customer", "home_invoice_1", "employee", "employee_id"): 1.0})
+        assert infer_foreign_keys(self._crm("home_invoice_1"), options=self.SEARCH, sampler=sampler) == []
+
+    def test_a_target_the_name_agrees_with_is_proposed(self):
+        sampler = _Overlaps({("customer", "home_employee_1", "employee", "employee_id"): 1.0})
+        (fk,) = infer_foreign_keys(self._crm("home_employee_1"), options=self.SEARCH, sampler=sampler)
+        assert fk.foreign_table == "employee"
+
+    def test_a_view_is_not_searched(self):
+        schema = self._crm()
+        schema.tables["customer"].is_view = True
+        sampler = _Overlaps({("customer", "support_rep", "employee", "employee_id"): 1.0})
+        assert infer_foreign_keys(schema, options=self.SEARCH, sampler=sampler) == []
+
+    def test_a_spent_budget_skips_a_column_whole_and_says_so(self, monkeypatch):
+        # Two keys to compare and one call left: searching half would read "one key" for
+        # what might be two, so the column is not searched at all.
+        import relational_schema_analyzer.fk_inference as fk_mod
+
+        warned: list[tuple[str, dict]] = []
+
+        class Recorder:
+            def warning(self, event, **fields):
+                warned.append((event, fields))
+
+        monkeypatch.setattr(fk_mod, "logger", Recorder())
+        sampler = _Overlaps({("customer", "support_rep", "employee", "employee_id"): 1.0})
+        opts = InferenceOptions(sample_overlap=True, search_by_values=True, max_value_probes=1)
+        assert infer_foreign_keys(self._crm(), options=opts, sampler=sampler) == []
+        assert sampler.calls == []
+        assert warned == [
+            ("fk_value_search_budget_spent", {"columns_not_searched": 1, "max_value_probes": 1})
+        ]
+
+    def test_a_key_that_could_not_be_checked_blocks_the_proposal(self):
+        def sampler(t, c, ft, fc):
+            if ft == "invoice":
+                raise RuntimeError("permission denied")
+            return 1.0
+
+        assert infer_foreign_keys(self._crm(), options=self.SEARCH, sampler=sampler) == []
+
+    def test_a_key_not_evaluated_blocks_the_proposal_too(self):
+        # "Could not check" is not "does not hold them": that key might be a second holder.
+        sampler = _Overlaps({
+            ("customer", "support_rep", "employee", "employee_id"): 1.0,
+            ("customer", "support_rep", "invoice", "invoice_id"): None,
+        })
+        assert infer_foreign_keys(self._crm(), options=self.SEARCH, sampler=sampler) == []

@@ -76,7 +76,12 @@ they have none. `analyze` proposes by name only unless asked to check: pass
 request (the MCP `analyze` tool's `sample_foreign_key_overlap`), or
 `RelationalSchemaAnalyzer(value_sampler=create_value_sampler(...))` in Python. A key
 whose values match nothing is then dropped, and each inferred relationship records its
-`method` and `evidence`, value overlap included (#42).
+`method` and `evidence`, value overlap included (#42). Names read past role words too
+(`original_language_id` ↔ `language`, `OwnerUserId` ↔ `users`). A key whose name says
+nothing about its target (`support_rep`, `link_to_member`) can be found from the values
+alone with `InferenceOptions(search_by_values=True)` and a sampler: it is proposed only
+when exactly one key holds the column's values, at confidence 0.5, and labelled "found by
+values, not by name". It is off by default and not yet in `analyze` (#80).
 
 **"Do you use the source's own catalog?"** Yes — introspection *is* catalog
 reading: `INFORMATION_SCHEMA`/`SHOW` surfaces for tables, columns, types, and

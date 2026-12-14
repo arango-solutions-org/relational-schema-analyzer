@@ -299,7 +299,7 @@ class TestTheRunnerReportsWhatMoved:
             "spurious": list(spurious),
             "declined": declined or {},
         }
-        return {m: {"chinook": s, "ALL": s} for m in ("names", "sampled", "keys")}
+        return {m: {"chinook": s, "ALL": s} for m in ("names", "sampled", "searched", "keys")}
 
     def test_an_unchanged_run_reports_nothing(self):
         from tests.corpus_run import compare

@@ -1009,7 +1009,28 @@ Planned next:
        (issues below).
      - [#80](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/80)
        waits for the four above: it finds keys from values alone, so it is the change most
-       likely to match by coincidence.
+       likely to match by coincidence. **Done, in two halves that ship differently.**
+       *Role words, on by default:* when no rule matches the whole name, leading words are
+       dropped until the rest names a table (`original_language_id` → `language`,
+       `OwnerUserId` → `users`, `eye_colour_id` → `colour`), or the name ends with another
+       table's key (`home_team_api_id` → `Team.team_api_id`, never a descriptive key), and
+       a trailing ordinal counts as a role (`atom_id2`). Method `role_name`, base 0.6/0.55.
+       12 keys found on the 14 databases, none wrong; two of them (`store.manager_staff_id`,
+       `tags.WikiPostId`) are real keys the dumps forget, now in the reference lists.
+       *Value search, opt-in* (`InferenceOptions(search_by_values=True)` with a sampler,
+       `max_value_probes` 2000): a column no name reached is compared with every key of a
+       compatible type, and proposed (method `value_overlap`, 0.5) only when exactly one
+       key holds ≥ 90% of its values; a key not checked or not evaluated blocks it. Guards:
+       no descriptive, label or measure names, no floating point or dates, no column named
+       for its own table, no target the name contradicts. 37 more keys on BIRD (every
+       `home_player_N`, every `link_to_*`, the `uuid` keys), none wrong; `ship_via` and
+       `support_rep_id` stay missed, their small integers sitting in several keys. The
+       guards were written against the four mistakes this corpus showed without them, so
+       it cannot also be their test: the search stays out of `analyze` until a corpus it
+       was not tuned on agrees. Corpus with the search: precision 1.000, recall 0.970 on
+       the three databases; BIRD 0.991 and 0.963 (from 0.983 and 0.528 with sampling
+       alone), its one wrong proposal the composite in #111. At most 773 sampler calls on
+       any one database.
   3. **Key discovery on every engine.**
      [#18](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/18)
      with [#59](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/59)
@@ -1090,9 +1111,8 @@ Planned next:
        [arango-schema-analyzer#84](https://github.com/arango-solutions-org/arango-schema-analyzer/issues/84),
        to start once this merges.
   3. [#80](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/80) —
-     **open.** Keys named for their role (`created_by`, `owner`). Needs a search that starts
-     from values. The largest of the three and the one most likely to match by coincidence,
-     so it needs a corpus measurement before it ships.
+     **done** (see "Open issues, in order", step 2): role words in names on by default, the
+     value search opt-in until a corpus it was not tuned on confirms it.
 
   Not adopted: their 95%-distinct-in-1,000-rows test for "unique" (ours confirms exactly),
   their check of only the lowest 20 values on each side (ours checks up to 10,000 child values

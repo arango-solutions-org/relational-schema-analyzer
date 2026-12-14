@@ -130,7 +130,13 @@ logger = get_logger(__name__)
 
 
 InferenceMethod = Literal[
-    "name_suffix", "name_no_underscore", "pk_name_match", "composite", "self_reference"
+    "name_suffix",
+    "name_no_underscore",
+    "pk_name_match",
+    "composite",
+    "self_reference",
+    "role_name",
+    "value_overlap",
 ]
 
 
@@ -189,6 +195,15 @@ class InferenceOptions:
     #: sampling off with a sampler present; ``True`` changes nothing without one.
     sample_overlap: Optional[bool] = None
     overlap_veto_on_zero: bool = True
+    #: Also look for keys whose name says nothing about the target (#80):
+    #: ``customer.support_rep_id``, ``Match.home_player_1``, ``attendance.link_to_member``.
+    #: Needs a sampler, and costs one sampler call per column and key it compares, up to
+    #: ``max_value_probes``. Off by default: see :func:`_value_led_candidates`.
+    search_by_values: bool = False
+    #: The most sampler calls the value search may make in one run. A column is searched
+    #: whole or not at all, so a spent budget never turns "two keys hold these values"
+    #: into "one does".
+    max_value_probes: int = 2000
 
 
 # ── Sampler protocol ────────────────────────────────────────────────
@@ -385,6 +400,12 @@ def infer_foreign_keys(
     if sampler is not None and opts.sample_overlap is not False:
         sampled = [_apply_sampler(c, sampler, opts) for c in all_candidates]
         all_candidates = [c for c in sampled if c is not None]
+
+    # Value search (#80), for columns no name rule reached. Its candidates carry their
+    # overlap already, so they skip the sampler pass above.
+    if checks_values and opts.search_by_values and sampler is not None:
+        named = {(c.table, c.columns[0]) for c in single}
+        all_candidates += _value_led_candidates(schema, named, declared_index, sampler, opts)
 
     # Dedup + rank + filter.
     deduped = _dedupe(all_candidates)
@@ -661,6 +682,11 @@ def _candidates_for_column(
     if self_ref is not None:
         candidates.append(self_ref)
 
+    # A key named for its role (#80), tried only when nothing above matched, so no
+    # existing proposal moves.
+    if not candidates:
+        candidates = _role_named_candidates(schema, table_name, col, key_index)
+
     # One slot per target table (#95), then trim to top-N per column. A target found by
     # a name pattern and again by key name (`orders.customer_id` -> `customers`) appeared
     # twice here, and the repeat could take the last slot from a different suggestion;
@@ -674,6 +700,289 @@ def _candidates_for_column(
             best[cand.foreign_table] = cand
     candidates = sorted(best.values(), key=lambda c: c.confidence, reverse=True)
     return candidates[: opts.max_candidates_per_column]
+
+
+#: A trailing ordinal: ``home_player_1``, ``atom_id2``. Several columns playing the same
+#: role in one row, numbered.
+_ORDINAL = re.compile(r"_?\d+$")
+#: Base confidence of a key found after removing role words (#80): the pattern 1 base
+#: (0.75) less the 0.15 a name that needed reading between the lines costs. With
+#: identical types it lands at 0.7, under every exact name match.
+_ROLE_NAME_BASE = 0.6
+#: The same for a name ending in another table's key name, from the pattern 4 base.
+_ROLE_KEY_NAME_BASE = 0.55
+
+
+def _role_named_candidates(
+    schema: Schema,
+    table_name: str,
+    col: Column,
+    key_index: dict[str, list[tuple[str, str, bool]]],
+) -> list[InferredForeignKey]:
+    """A key named for the role it plays before the thing it points at (#80).
+
+    ``film.original_language_id`` points at ``language``, ``posts.OwnerUserId`` at
+    ``users``, ``superhero.eye_colour_id`` at ``colour``, and ``Match.home_team_api_id``
+    at ``Team.team_api_id``. Patterns 1–4 read the whole name before ``_id`` as the
+    table, so they found none of these.
+
+    Two readings, the first that finds anything wins:
+
+    1. ``{role}_{table}_id``: drop leading words one at a time, the fewest first, until
+       what is left before ``_id`` names a table (exactly, or behind a known table-name
+       prefix, as pattern 1 finds it).
+    2. ``{role}_{key}``: the name ends with another table's non-generic key name. Not a
+       descriptive key (``player_name`` is not ``League.name``; see #27).
+
+    A trailing ordinal is a role too (``atom_id2``), so it is removed first and then the
+    whole name may be read. Base 0.6 and 0.55, below every exact match.
+
+    Measured on Chinook, Northwind, Pagila and the BIRD benchmark's 11 dev databases:
+    12 keys found, none of them wrong.
+    """
+    snake = _CAMEL_BOUNDARY.sub("_", col.name).lower()
+    stripped = _ORDINAL.sub("", snake)
+    ordinal = snake[len(stripped):].lstrip("_")
+    words = [w for w in stripped.split("_") if w]
+    first = 0 if ordinal else 1  # with no ordinal, at least one role word must go
+    out: list[InferredForeignKey] = []
+
+    def removed(i: int) -> str:
+        parts = ([f"role word(s) '{'_'.join(words[:i])}_'"] if i else []) + (
+            [f"ordinal '{ordinal}'"] if ordinal else []
+        )
+        return " and ".join(parts)
+
+    if len(words) >= 2 and words[-1] == "id":
+        for i in range(first, len(words) - 1):
+            hits = [
+                h
+                for h in _candidate_tables_for_prefix(schema, "_".join(words[i:-1]), table_name)
+                if h[0] != table_name
+            ]
+            for foreign_table, foreign_col, is_pk, table_prefix in hits:
+                penalty = (0.0 if is_pk else _UNIQUE_TARGET_PENALTY) + (
+                    0.0 if table_prefix is None else _PREFIXED_TABLE_PENALTY
+                )
+                cand = _make_candidate(
+                    schema,
+                    table_name,
+                    [col.name],
+                    foreign_table,
+                    [foreign_col],
+                    method="role_name",
+                    base_confidence=_ROLE_NAME_BASE - penalty,
+                    evidence=[
+                        f"name '{col.name}' → {foreign_table}.{foreign_col} "
+                        f"after removing {removed(i)}"
+                    ],
+                )
+                if cand is not None:
+                    out.append(cand)
+            if hits:
+                return out
+
+    for i in range(first, len(words)):
+        tail = "_".join(words[i:])
+        if tail in ("id", "uuid", "pk", "key") or _DESCRIPTIVE.search(tail):
+            continue
+        for foreign_table, foreign_col, is_pk in _within_own_copy(
+            table_name, key_index.get(tail, [])
+        ):
+            if foreign_table == table_name:
+                continue
+            cand = _make_candidate(
+                schema,
+                table_name,
+                [col.name],
+                foreign_table,
+                [foreign_col],
+                method="role_name",
+                base_confidence=_ROLE_KEY_NAME_BASE
+                - (0.0 if is_pk else _UNIQUE_TARGET_PENALTY),
+                evidence=[
+                    f"name '{col.name}' ends with the "
+                    f"{'primary key' if is_pk else 'UNIQUE column'} '{foreign_col}' of "
+                    f"'{foreign_table}' after removing {removed(i)}"
+                ],
+            )
+            if cand is not None:
+                out.append(cand)
+        if out:
+            return out
+    return out
+
+
+#: A value search keeps a key only if it holds at least this share of the column's
+#: sampled values: NVIDIA Auto Ontology's threshold for the same search.
+_VALUE_SEARCH_MIN_OVERLAP = 0.9
+#: Base confidence of a key found by values alone: under every name match, above
+#: ``min_confidence``. The overlap is already measured, so nothing is added for it.
+_VALUE_OVERLAP_BASE = 0.5
+#: Words naming a label, not a reference (NVIDIA's skip list, beside key profiling's
+#: descriptive words).
+_LABEL_WORDS = re.compile(r"(label|desc|comment|note)", re.I)
+#: Words naming a measure. A count or an amount is a small number that a large, dense
+#: key happens to contain: ``posts.ViewCount`` sat inside ``postHistory.Id`` (#80).
+_MEASURE_WORDS = re.compile(
+    r"(count|amount|qty|quantity|price|total|sum|score|size|length|age|rank|weight"
+    r"|height|balance|cost|rate|percent|pct)",
+    re.I,
+)
+_VALUE_SEARCH_CATEGORIES = frozenset({"integer", "decimal", "string", "uuid"})
+_FLOATING = re.compile(r"^\s*(float|double|real|binary_double|binary_float)", re.I)
+
+
+def _tables_named_in(schema: Schema, name: str, source_table: str) -> set[str]:
+    """Every table some run of the column name's words names, as pattern 1 finds one."""
+    words = [w for w in _ORDINAL.sub("", _CAMEL_BOUNDARY.sub("_", name).lower()).split("_") if w]
+    words = [w for w in words if w not in _KEY_WORDS]
+    found: set[str] = set()
+    for i in range(len(words)):
+        for j in range(i + 1, len(words) + 1):
+            found |= {
+                h[0] for h in _candidate_tables_for_prefix(schema, "_".join(words[i:j]), source_table)
+            }
+    return found
+
+
+def _value_search_skips(schema: Schema, table_name: str, col: Column) -> bool:
+    """Is this column one the value search should leave alone? See the guards below."""
+    if col.type_category not in _VALUE_SEARCH_CATEGORIES or _FLOATING.match(col.data_type):
+        return True
+    name = col.name
+    if (_DESCRIPTIVE.search(name) and not _id_like(name)) or _LABEL_WORDS.search(name):
+        return True
+    if _MEASURE_WORDS.search(name) and not _id_like(name):
+        return True
+    # Named for its own table, it is that table's own identifier, not a reference:
+    # `Team.team_fifa_api_id` sat inside `Player_Attributes.id` by coincidence.
+    return name.lower() not in ("id",) and table_name in _tables_named_in(schema, name, table_name)
+
+
+def _value_led_candidates(
+    schema: Schema,
+    named: set[tuple[str, str]],
+    declared_index: dict[str, set[tuple[str, ...]]],
+    sampler: Sampler,
+    opts: InferenceOptions,
+) -> list[InferredForeignKey]:
+    """Keys the name says nothing about, found by which key holds the values (#80).
+
+    Every other way of finding a candidate starts from the column's name, so values
+    could confirm a key but never find one: ``customer.support_rep_id → employee``,
+    ``Match.home_player_1 → Player.player_api_id`` and ``attendance.link_to_member →
+    member.member_id`` were never proposed.
+
+    This compares a column that no name rule reached with every declared single-column
+    key of a compatible type in another table, and proposes one only when **exactly
+    one** key holds at least 90% of its sampled values. Short integers sit in nearly
+    every sequential key, so they come out ambiguous and nothing is proposed; that is
+    the main protection, and it means ``ship_via`` (values 1-3) is still not found.
+    The others:
+
+    * not a view, not the table's own one-column primary key, not a column a declared
+      key already covers, not a type with no business being a key (floating point,
+      dates, booleans);
+    * not a descriptive, label or measure name (``url``, ``label``, ``ViewCount``);
+    * not a column named for its own table (``Team.team_fifa_api_id``);
+    * not a target the name contradicts: ``home_player_1`` may point only at a table
+      called player, and a name naming no table may point anywhere;
+    * within the source table's own copy (``old_``/``new_``), as for names (#81).
+
+    Measured on Chinook, Northwind, Pagila and the BIRD benchmark's 11 dev databases:
+    38 keys found, none wrong, in 2,275 sampler calls. The guards were written against
+    the four wrong proposals that corpus showed without them, so the corpus cannot be
+    their test as well, which is why the search is off by default.
+    """
+    out: list[InferredForeignKey] = []
+    budget = opts.max_value_probes
+    skipped_for_budget = 0
+    for table_name, table in schema.tables.items():
+        if table.is_view:
+            continue
+        own_pk = table.primary_key[0] if len(table.primary_key) == 1 else None
+        for col in table.columns:
+            if (
+                (table_name, col.name) in named
+                or col.name == own_pk
+                or _column_is_covered_by_declared_fk(col.name, table_name, declared_index)
+                or _value_search_skips(schema, table_name, col)
+            ):
+                continue
+            targets = _value_search_targets(schema, table_name, col)
+            if not targets:
+                continue
+            if len(targets) > budget:
+                skipped_for_budget += 1
+                continue
+            hits: list[tuple[str, str, bool, float]] = []
+            for foreign_table, foreign_col, is_pk in targets:
+                budget -= 1
+                try:
+                    overlap = sampler(table_name, col.name, foreign_table, foreign_col)
+                except Exception as err:  # noqa: BLE001
+                    logger.warning(
+                        "fk_value_search_failed",
+                        table=table_name,
+                        column=col.name,
+                        foreign_table=foreign_table,
+                        error=_masked(sampler, err),
+                    )
+                    hits = []  # a key we could not check might also hold the values
+                    break
+                if overlap is None:
+                    hits = []  # not evaluated: as above, it might hold them too
+                    break
+                if overlap >= _VALUE_SEARCH_MIN_OVERLAP:
+                    hits.append((foreign_table, foreign_col, is_pk, overlap))
+                    if len(hits) > 1:
+                        break  # ambiguous: the rest cannot make it one
+            if len(hits) != 1:
+                continue
+            foreign_table, foreign_col, is_pk, overlap = hits[0]
+            named_tables = _tables_named_in(schema, col.name, table_name) - {table_name}
+            if named_tables and foreign_table not in named_tables:
+                continue  # the name says it points somewhere else
+            note = " (after normalizing case/whitespace)" if _normalized(overlap) else ""
+            out.append(
+                InferredForeignKey(
+                    table=table_name,
+                    columns=[col.name],
+                    foreign_table=foreign_table,
+                    foreign_columns=[foreign_col],
+                    confidence=_VALUE_OVERLAP_BASE,
+                    method="value_overlap",
+                    evidence=[
+                        f"found by values, not by name: {float(overlap):.2f} of sampled "
+                        f"values are in {foreign_table}.{foreign_col}"
+                        f"{'' if is_pk else ' (UNIQUE column)'}{note}, and in no other "
+                        f"key of a compatible type"
+                    ],
+                )
+            )
+    if skipped_for_budget:
+        logger.warning(
+            "fk_value_search_budget_spent",
+            columns_not_searched=skipped_for_budget,
+            max_value_probes=opts.max_value_probes,
+        )
+    return out
+
+
+def _value_search_targets(
+    schema: Schema, table_name: str, col: Column
+) -> list[tuple[str, str, bool]]:
+    """The declared single-column keys a value search compares ``col`` with."""
+    targets: list[tuple[str, str, bool]] = []
+    for foreign_table, foreign in schema.tables.items():
+        if foreign_table == table_name or _same_partition_family(schema, table_name, foreign_table):
+            continue
+        for key_col, is_pk in _single_column_candidate_keys(foreign):
+            fcol = _find_col(foreign, key_col)
+            if fcol is not None and _types_compatible(col, fcol):
+                targets.append((foreign_table, key_col, is_pk))
+    return _within_own_copy(table_name, targets)
 
 
 #: Words that say a column points at another row of its own table, in any table:
