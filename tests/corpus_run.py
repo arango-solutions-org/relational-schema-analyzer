@@ -58,13 +58,18 @@ UNDECLARED: dict[str, list[str]] = {
         "payment_p2022_07(customer_id) -> customer(customer_id)",
         "payment_p2022_07(rental_id) -> rental(rental_id)",
         "payment_p2022_07(staff_id) -> staff(staff_id)",
+        # The dump declares `store`'s address key but not its manager's; every one of the
+        # 500 `manager_staff_id` values is a `staff_id`.
+        "store(manager_staff_id) -> staff(staff_id)",
     ],
 }
 
-#: The three measurements. ``names`` is what ``analyze`` does today (#42): name rules
-#: only. ``sampled`` adds value overlap, as r2g and direct callers run it. ``keys`` strips
-#: every key and asks key profiling to find the primary keys again.
-MEASURES = ("names", "sampled", "keys")
+#: The measurements. ``names`` is what ``analyze`` does by default: name rules only.
+#: ``sampled`` adds value overlap, as r2g, direct callers and ``analyze
+#: --sample-overlap`` run it. ``searched`` adds the value search for keys no name points
+#: at (#80, ``search_by_values``). ``keys`` strips every key and asks key profiling to
+#: find the primary keys again.
+MEASURES = ("names", "sampled", "searched", "keys")
 
 
 def _dsn(base: str, database: str) -> str:
@@ -162,6 +167,15 @@ def measure(
                     schema,
                     corpus=name,
                     options=InferenceOptions(sample_overlap=True),
+                    sampler=sampler,
+                    undeclared=known,
+                )
+            )
+            scores["searched"].append(
+                score_fk_inference(
+                    schema,
+                    corpus=name,
+                    options=InferenceOptions(sample_overlap=True, search_by_values=True),
                     sampler=sampler,
                     undeclared=known,
                 )
