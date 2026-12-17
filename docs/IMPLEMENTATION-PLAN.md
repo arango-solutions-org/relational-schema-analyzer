@@ -828,6 +828,9 @@ projection — the whole core (Phases 0–5) landed together in the first releas
     Opt-in, a value search for keys whose name says nothing about their target
     (`InferenceOptions(search_by_values=True)`, method `value_overlap`); off by default
     and not in `analyze` until #114 measures it on schemas it was not tuned on.
+  - *Columns named just for a table*: `city.country` → `country`, `claims.encounter` →
+    `encounters`, `match.team_1` → `team` (method `table_name`, base 0.5), only when no
+    other rule matched.
   - *Descriptive names need a value check* (#27 step 3, PR #113): `circuits.url` is no
     longer proposed as a reference to `races.url` from names alone.
   - *One suggestion slot per target* (#95, PR #108).
