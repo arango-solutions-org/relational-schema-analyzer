@@ -136,6 +136,7 @@ InferenceMethod = Literal[
     "composite",
     "self_reference",
     "role_name",
+    "table_name",
     "value_overlap",
 ]
 
@@ -686,6 +687,10 @@ def _candidates_for_column(
     # existing proposal moves.
     if not candidates:
         candidates = _role_named_candidates(schema, table_name, col, key_index)
+    # A column named just for a table (`city.country` -> `country`), last for the same
+    # reason.
+    if not candidates:
+        candidates = _table_named_candidates(schema, table_name, col)
 
     # One slot per target table (#95), then trim to top-N per column. A target found by
     # a name pattern and again by key name (`orders.customer_id` -> `customers`) appeared
@@ -711,6 +716,47 @@ _ORDINAL = re.compile(r"_?\d+$")
 _ROLE_NAME_BASE = 0.6
 #: The same for a name ending in another table's key name, from the pattern 4 base.
 _ROLE_KEY_NAME_BASE = 0.55
+
+
+#: Base confidence of a column named just for a table, with no ``_id`` to say it holds
+#: a key (``city.country``, ``claims.encounter``): below every pattern that names one.
+_TABLE_NAME_BASE = 0.5
+
+
+def _table_named_candidates(schema: Schema, table_name: str, col: Column) -> list[InferredForeignKey]:
+    """A column whose whole name, less any ordinal, names another table.
+
+    ``city.country`` holds a ``country`` key, ``claims.encounter`` an ``encounters``
+    one, and ``borders.country1`` and ``country2`` both point at ``country``. Patterns
+    1–4 need an ``_id`` or a key's own name, so none of these was proposed. The target
+    is each single-column key of the named table; the type check and the scores decide
+    between a surrogate and a natural key, as they do for pattern 1.
+    """
+    name = _ORDINAL.sub("", _CAMEL_BOUNDARY.sub("_", col.name).lower())
+    if not name or name in ("id", "uuid", "pk", "key"):
+        return []
+    out: list[InferredForeignKey] = []
+    for foreign_table, foreign_col, is_pk, table_prefix in _candidate_tables_for_prefix(
+        schema, name, table_name
+    ):
+        if foreign_table == table_name:
+            continue
+        penalty = (0.0 if is_pk else _UNIQUE_TARGET_PENALTY) + (
+            0.0 if table_prefix is None else _PREFIXED_TABLE_PENALTY
+        )
+        cand = _make_candidate(
+            schema,
+            table_name,
+            [col.name],
+            foreign_table,
+            [foreign_col],
+            method="table_name",
+            base_confidence=_TABLE_NAME_BASE - penalty,
+            evidence=[f"column '{col.name}' is named for table '{foreign_table}'"],
+        )
+        if cand is not None:
+            out.append(cand)
+    return out
 
 
 def _role_named_candidates(

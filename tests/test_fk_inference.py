@@ -2069,6 +2069,40 @@ class TestRoleNamedKeys:
         assert infer_foreign_keys(_schema(self._with("employees", "backup_employees_id"))) == []
 
 
+class TestTableNamed:
+    @staticmethod
+    def _keyed(name: str, key: str = "code") -> Table:
+        return _tbl(name, [(key, "text", False, True)], pk=[key])
+
+    @staticmethod
+    def _with(table: str, *cols: str) -> Table:
+        return _tbl(table, [("id", "integer", False, True), *((c, "text", True, False) for c in cols)], pk=["id"])
+
+    def test_a_column_named_for_a_table(self):
+        (fk,) = infer_foreign_keys(_schema(self._keyed("country"), self._with("city", "Country")))
+        assert (fk.foreign_table, fk.foreign_columns, fk.method) == ("country", ["code"], "table_name")
+        assert fk.confidence == pytest.approx(0.6)  # 0.5, plus identical types
+        assert "named for table 'country'" in fk.evidence[0]
+
+    def test_a_plural_table_and_numbered_columns(self):
+        fks = infer_foreign_keys(_schema(self._keyed("teams", "id"), self._with("match", "team_1", "team_2")))
+        assert sorted((fk.columns[0], fk.foreign_table, fk.method) for fk in fks) == [
+            ("team_1", "teams", "table_name"),
+            ("team_2", "teams", "table_name"),
+        ]
+
+    def test_any_other_rule_wins(self):
+        country = _tbl("country", [("country_id", "text", False, True)], pk=["country_id"])
+        (fk,) = infer_foreign_keys(_schema(country, self._with("city", "country_id")))
+        assert fk.method == "name_suffix"
+
+    def test_a_name_that_names_no_table_finds_nothing(self):
+        assert infer_foreign_keys(_schema(self._keyed("country"), self._with("city", "region"))) == []
+
+    def test_its_own_table_is_never_the_target(self):
+        assert infer_foreign_keys(_schema(self._with("country", "country"))) == []
+
+
 class _Overlaps:
     """A sampler answering from a table of overlaps; anything unlisted overlaps 0.0."""
 
