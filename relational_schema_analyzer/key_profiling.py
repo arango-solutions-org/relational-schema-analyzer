@@ -113,7 +113,7 @@ _CAMEL_ID = re.compile(r"[a-z0-9]Id$")
 def _id_like(name: str) -> bool:
     if _CAMEL_ID.search(name):
         return True
-    return bool(re.search(r"_(?:id|key|no|num|number|code)$|^uuid$", name, re.I))
+    return bool(re.search(r"_(?:id|key|no|num|number|code)$|^(?:uuid|code)$", name, re.I))
 
 
 def _table_names(table_name: str) -> tuple[str, str]:
