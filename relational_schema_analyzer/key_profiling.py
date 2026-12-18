@@ -276,7 +276,14 @@ def _score_single(
     rows: int,
     references: dict[str, str],
     table_names: set[str],
+    alone: Optional[str] = None,
 ) -> tuple[float, list[str]]:
+    """Score one unique column, with the reasons for the score.
+
+    ``alone`` says why this column is the only possible key in its table (every other
+    column that could be one repeats a value, or there is none), when it is: then a
+    small table does not halve the score (#125).
+    """
     name = col.name
     low = name.lower()
     # Both the table's own name and its singular: keys are sometimes plural
@@ -336,8 +343,15 @@ def _score_single(
                 "so a date unique on its own is more likely a coincidence than the key"
             )
     if rows < MIN_CONVINCING_ROWS:
-        score *= 0.5
-        reasons.append(f"only {rows} rows: uniqueness is weak evidence")
+        # Few rows make "every value differs" weak evidence when several columns are
+        # unique: any of them could be so by chance. When this is the only one, the
+        # data has still told it apart from every other candidate -- a list of options,
+        # revenue per year, orders per date -- and there is nothing to confuse it with.
+        if alone is not None and rows > 1:
+            reasons.append(f"only {rows} rows, but {alone}")
+        else:
+            score *= 0.5
+            reasons.append(f"only {rows} rows: uniqueness is weak evidence")
     return max(0.0, min(1.0, score)), reasons
 
 
@@ -464,6 +478,7 @@ def _unique_single_columns(
     table_names: set[str],
     *,
     note: tuple[str, ...] = (),
+    whole_table: bool = False,
 ) -> tuple[Optional[str], list[KeyCandidate], bool]:
     """Screen ``usable`` on a sample, confirm the survivors over the whole table, score them.
 
@@ -471,7 +486,8 @@ def _unique_single_columns(
     ended early, so each caller can record its own "not evaluated" reason: ``"screen"``
     (the sample probe declined), ``"empty"`` (no rows), ``"confirm"`` (the whole-table
     probe declined), or ``None`` when it ran to the end. ``note`` is appended to every
-    candidate's reasons.
+    candidate's reasons. ``whole_table`` says ``usable`` is every column of the table
+    that could be a key, so a column found unique alone among them is told so.
     """
     # 1. Screen on a sample: a duplicate or NULL here is conclusive.
     sample = probe.column_stats(table.name, [c.name for _, c in usable], sample=True)
@@ -491,12 +507,20 @@ def _unique_single_columns(
             return "confirm", [], False
         exact = confirmed
 
+    unique = [(i, c) for i, c in survivors if _is_unique_non_null(exact[c.name])]
+    alone: Optional[str] = None
+    if whole_table and len(unique) == 1:
+        alone = (
+            "every other column that could be a key repeats a value"
+            if len(usable) > 1
+            else "it is the only column that could be a key"
+        )
     found: list[KeyCandidate] = []
-    for position, col in survivors:
+    for position, col in unique:
         stats = exact[col.name]
-        if not _is_unique_non_null(stats):
-            continue  # unique in the sample only
-        score, reasons = _score_single(table, col, position, stats[0], references, table_names)
+        score, reasons = _score_single(
+            table, col, position, stats[0], references, table_names, alone
+        )
         found.append(
             KeyCandidate(table.name, (col.name,), score, stats[0], stats[2], (*reasons, *note))
         )
@@ -518,7 +542,7 @@ def _profile_table(
         return
 
     stopped, found, whole_table_seen = _unique_single_columns(
-        table, probe, usable, references, table_names
+        table, probe, usable, references, table_names, whole_table=True
     )
     if stopped is not None:
         profile.not_evaluated[table.name] = {
