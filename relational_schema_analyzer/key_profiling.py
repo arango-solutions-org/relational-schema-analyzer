@@ -40,7 +40,7 @@ from itertools import combinations, islice
 from math import comb
 from typing import Any, Optional, Protocol, Sequence
 
-from .naming import singularize
+from .naming import singularize, split_identifier
 from .types import Column, Schema, Table
 
 ColumnStats = tuple[int, int, int]
@@ -110,15 +110,43 @@ _FLOAT_TYPE = re.compile(r"^(float|double|real|binary_double|binary_float)", re.
 _CAMEL_ID = re.compile(r"[a-z0-9]Id$")
 
 
+def _key_form(name: str) -> str:
+    """``name`` as snake_case words: ``Product Code``, ``ScheduleCode`` -> ``product_code`` (#117).
+
+    Spaces, runs of spaces, hyphens and camelCase boundaries all become one ``_``, so a
+    name is matched against key words and table names however the source spells it. An
+    all-caps run stays one word (``ORDERID``, ``PAID``): :func:`_names_a_table_id` reads
+    those, and only when the prefix names a table.
+    """
+    return "_".join(split_identifier(name)).lower()
+
+
+def _name_forms(name: str) -> set[str]:
+    """The lower-cased name and its :func:`_key_form`; the same string for snake_case."""
+    return {name.lower(), _key_form(name)}
+
+
 def _id_like(name: str) -> bool:
     if _CAMEL_ID.search(name):
         return True
-    return bool(re.search(r"_(?:id|key|no|num|number|code)$|^uuid$", name, re.I))
+    return any(
+        re.search(r"_(?:id|key|no|num|number|code)$|^uuid$", form) for form in _name_forms(name)
+    )
 
 
-def _table_names(table_name: str) -> tuple[str, str]:
-    """The lower-cased table name and its singular, both used to match ``<name>_id``."""
-    return table_name.lower(), singularize(table_name).lower()
+def _table_names(table_name: str) -> tuple[str, ...]:
+    """The table's name and its singular, lower-cased and in :func:`_key_form`.
+
+    All used to match ``<name>_id``: ``Order Details`` gives ``order details``,
+    ``order detail``, ``order_details`` and ``order_detail``.
+    """
+    names = (table_name.lower(), singularize(table_name).lower())
+    return tuple(dict.fromkeys(names + tuple(_key_form(n) for n in names)))
+
+
+def _own_id_names(table: Table) -> set[str]:
+    """``<table>_id`` and ``<table>id`` in every form of the table's name and its singular."""
+    return {f"{n}{sep}id" for n in _table_names(table.name) for sep in ("_", "")}
 
 
 def _names_a_table_id(name: str, table_names: set[str]) -> bool:
@@ -163,8 +191,7 @@ def _has_name_evidence(name: str, table: Table, table_names: set[str]) -> bool:
     low = name.lower()
     if low == "id":
         return False
-    own = {f"{n}{sep}id" for n in _table_names(table.name) for sep in ("_", "")}
-    return low in own or _identifier(name, table_names)
+    return bool(_name_forms(name) & _own_id_names(table)) or _identifier(name, table_names)
 
 
 def _suitable(col: Any) -> bool:
@@ -189,18 +216,20 @@ def _score_single(
     name = col.name
     low = name.lower()
     # Both the table's own name and its singular: keys are sometimes plural
-    # (ACCOUNTS_ID) and sometimes singular (ACCOUNT_ID) on a plural table.
-    own = {f"{n}{sep}id" for n in _table_names(table.name) for sep in ("_", "")}
+    # (ACCOUNTS_ID) and sometimes singular (ACCOUNT_ID) on a plural table. Every
+    # spelling of the column is compared, so `Subject ID` reads as `subject_id` (#117).
+    forms = _name_forms(name)
+    is_own = bool(forms & _own_id_names(table))
     score, reasons = 0.5, ["non-null and unique over every row"]
     # <other_table>_ID is the foreign-key naming convention FK inference itself
     # relies on. Unique here usually means "one row per referenced thing" (one
     # event per contact in a small table), not that it identifies this table.
     # A name that is also this table's own (ACCOUNT vs ACCOUNTS) is not a reference.
-    referenced = references.get(low)
-    if referenced is not None and referenced != table.name and low not in own:
+    referenced = next((references[f] for f in sorted(forms) if f in references), None)
+    if referenced is not None and referenced != table.name and not is_own:
         score -= 0.2
         reasons.append(f"named after another table ({referenced}), so likely a reference to it")
-    if low in own:
+    if is_own:
         score += 0.3
         reasons.append(f"named after its table ({table.name} -> {name})")
     elif low == "id":
