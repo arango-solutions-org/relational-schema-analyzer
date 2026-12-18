@@ -2199,3 +2199,40 @@ class TestValueSearch:
             ("customer", "support_rep", "invoice", "invoice_id"): None,
         })
         assert infer_foreign_keys(self._crm(), options=self.SEARCH, sampler=sampler) == []
+
+    # ── #127: never a date or time key as a target ──────────────────────
+
+    @staticmethod
+    def _with_a_date_keyed_table(date_type: str) -> Schema:
+        # `rep_code` holds employee codes. `daily_totals` is keyed by a date, and dates
+        # count as text to _types_compatible, so the search used to measure the codes
+        # against it too.
+        return _schema(
+            _tbl("daily_totals", [("order_date", date_type, False, True)], pk=["order_date"]),
+            _tbl("employee", [("employee_code", "text", False, True)], pk=["employee_code"]),
+            _tbl("customer", [("customer_id", "integer", False, True), ("rep_code", "text", True, False)],
+                 pk=["customer_id"]),
+        )
+
+    @pytest.mark.parametrize("date_type", ["timestamp", "date", "time"])
+    def test_a_date_key_is_never_compared_with_a_text_column(self, date_type):
+        # The comparison fails on the cast (None, "not measured"), and a target not
+        # measured blocks the column, so the real target was lost with it.
+        sampler = _Overlaps({
+            ("customer", "rep_code", "employee", "employee_code"): 1.0,
+            ("customer", "rep_code", "daily_totals", "order_date"): None,
+        })
+        (fk,) = infer_foreign_keys(
+            self._with_a_date_keyed_table(date_type), options=self.SEARCH, sampler=sampler
+        )
+        assert (fk.table, fk.columns, fk.foreign_table) == ("customer", ["rep_code"], "employee")
+        assert all(ft != "daily_totals" for _, _, ft, _ in sampler.calls)
+
+    def test_the_shared_type_check_still_pairs_text_with_dates(self):
+        # Only the value search leaves dates alone: by name, a text column holding dates
+        # may still point at a date key, so _types_compatible is unchanged.
+        from relational_schema_analyzer.fk_inference import _types_compatible
+
+        assert _types_compatible(
+            Column(name="order_date", data_type="text"), Column(name="d", data_type="timestamp")
+        )

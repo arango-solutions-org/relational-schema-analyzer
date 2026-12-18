@@ -1073,14 +1073,25 @@ def _value_led_candidates(
 def _value_search_targets(
     schema: Schema, table_name: str, col: Column
 ) -> list[tuple[str, str, bool]]:
-    """The declared single-column keys a value search compares ``col`` with."""
+    """The declared single-column keys a value search compares ``col`` with.
+
+    Never a date or time key (#127). The search already leaves local dates alone
+    (:data:`_VALUE_SEARCH_CATEGORIES`), and :func:`_types_compatible` counts dates as
+    text, so without this every text column searched -- a city, a phone number -- was
+    measured against any table keyed by a date, failing on the cast or answering "no"
+    while spending the probe budget.
+    """
     targets: list[tuple[str, str, bool]] = []
     for foreign_table, foreign in schema.tables.items():
         if foreign_table == table_name or _same_partition_family(schema, table_name, foreign_table):
             continue
         for key_col, is_pk in _single_column_candidate_keys(foreign):
             fcol = _find_col(foreign, key_col)
-            if fcol is not None and _types_compatible(col, fcol):
+            if (
+                fcol is not None
+                and fcol.type_category != "temporal"
+                and _types_compatible(col, fcol)
+            ):
                 targets.append((foreign_table, key_col, is_pk))
     return _within_own_copy(table_name, targets)
 
