@@ -25,7 +25,8 @@ because a wrong identity key creates duplicate records that surface much later.
    unique today by accident. Candidates are scored on generic conventions
    (identifier-like names, a name derived from the table, type, position; a
    column named after *another* table counts against it, being the foreign-key
-   convention) and every score carries the reasons behind it.
+   convention, and so does a date beside columns named like keys, #119) and every
+   score carries the reasons behind it.
 
 Queries go through a :class:`KeyProbe`, so cost governance is the probe's job;
 :class:`~relational_schema_analyzer.fk_inference.SnowflakeValueSampler` is one,
@@ -247,6 +248,16 @@ def _named_after_a_table(table: Table, name: str, table_names: set[str]) -> bool
     return any(f in table_names and f not in own for f in _name_forms(name))
 
 
+def _key_like(table: Table, name: str, references: dict[str, str], table_names: set[str]) -> bool:
+    """Named like a key or a reference: ``id``, ``MemberID``, ``ScheduleCode``, ``Product``."""
+    return (
+        name.lower() == "id"
+        or _identifier(name, table_names)
+        or _referenced_table(table, name, references) is not None
+        or _named_after_a_table(table, name, table_names)
+    )
+
+
 def _suitable(col: Any) -> bool:
     if col.type_category in _UNSUITABLE_CATEGORIES:
         return False
@@ -303,6 +314,27 @@ def _score_single(
     elif col.type_category == "temporal":
         score -= 0.2
         reasons.append("timestamps are often unique by accident")
+        # A date unique beside columns named like keys (one payment per day, in a
+        # table of member, schedule and trainer IDs) is far more likely a coincidence
+        # than the key, which usually combines those columns. Only a name can then
+        # make the date the key on its own: a date with none cannot reach the default
+        # cut-off of 0.30 (#119). A table whose other columns are only figures --
+        # orders per date, a calendar -- is grained by the date and keeps it.
+        named = is_own or low == "id" or _identifier(name, table_names)
+        beside = [
+            c.name
+            for c in table.columns
+            if c.name != name
+            and c.type_category != "temporal"
+            and _suitable(c)
+            and _key_like(table, c.name, references, table_names)
+        ]
+        if beside and not named:
+            score -= 0.15
+            reasons.append(
+                f"the table also has columns named like keys ({', '.join(beside)}), "
+                "so a date unique on its own is more likely a coincidence than the key"
+            )
     if rows < MIN_CONVINCING_ROWS:
         score *= 0.5
         reasons.append(f"only {rows} rows: uniqueness is weak evidence")
@@ -571,12 +603,7 @@ def _search_composites(
     for i, col in usable:
         if col.name in unique_alone:
             continue
-        if (
-            col.name.lower() == "id"
-            or _identifier(col.name, table_names)
-            or _referenced_table(table, col.name, references) is not None
-            or _named_after_a_table(table, col.name, table_names)
-        ):
+        if _key_like(table, col.name, references, table_names):
             pool.append((i, col.name, False))
         elif _date_like(col):
             pool.append((i, col.name, True))
