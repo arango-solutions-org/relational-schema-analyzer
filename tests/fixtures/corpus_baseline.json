@@ -5,14 +5,13 @@
         "right": {},
         "wrong": {}
       },
-      "correct": 36,
+      "correct": 37,
       "declined": {
         "northwind.customer_customer_demo": "empty table",
         "northwind.customer_demographics": "empty table"
       },
       "expected": 47,
       "missed": [
-        "employee_territories(employee_id,territory_id)",
         "payment(payment_date,payment_id)",
         "payment_p2022_01(payment_date,payment_id)",
         "payment_p2022_02(payment_date,payment_id)",
@@ -22,11 +21,10 @@
         "payment_p2022_06(payment_date,payment_id)",
         "payment_p2022_07(payment_date,payment_id)"
       ],
-      "precision": 0.8,
+      "precision": 0.8222222222222222,
       "proposed": 45,
-      "recall": 0.8,
+      "recall": 0.8222222222222222,
       "spurious": [
-        "employee_territories(territory_id)",
         "payment(payment_id)",
         "payment_p2022_01(payment_id)",
         "payment_p2022_02(payment_id)",
@@ -58,21 +56,17 @@
         "right": {},
         "wrong": {}
       },
-      "correct": 11,
+      "correct": 12,
       "declined": {
         "customer_customer_demo": "empty table",
         "customer_demographics": "empty table"
       },
       "expected": 14,
-      "missed": [
-        "employee_territories(employee_id,territory_id)"
-      ],
-      "precision": 0.9166666666666666,
+      "missed": [],
+      "precision": 1.0,
       "proposed": 12,
-      "recall": 0.9166666666666666,
-      "spurious": [
-        "employee_territories(territory_id)"
-      ],
+      "recall": 1.0,
+      "spurious": [],
       "unchecked": []
     },
     "pagila": {

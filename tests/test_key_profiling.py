@@ -188,6 +188,10 @@ def test_profiling_never_mutates_the_schema(env):
         ("Barcode", False),
         ("postcode", False),
         ("Qty in Stock", False),
+        # #118: a column named PK is the key by name.
+        ("PK", True),
+        ("pk", True),
+        ("PKG", False),
     ],
 )
 def test_identifier_like_names(name, expected):

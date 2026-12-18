@@ -14,10 +14,13 @@ because a wrong identity key creates duplicate records that surface much later.
 2. *Confirm exactly.* Survivors are re-counted over the whole table -- unless the
    sample already covered every row. A candidate is never reported on sample
    evidence alone.
-3. *Composite keys.* Only when no single column qualifies: pairs of
-   identifier-like columns, bounded by ``max_pair_checks``. A search cut short
-   by that bound, or by a declined probe, leaves the table in
-   ``not_evaluated`` -- it is never reported as having no key.
+3. *Composite keys.* When no single column is a convincing key -- none is unique,
+   or the only unique ones are a date or a column named after another table,
+   both often unique by accident -- combinations of identifier-like columns,
+   columns named after a table, and date or period columns, smallest first, up
+   to ``max_key_columns`` columns and bounded by ``max_pair_checks`` checks in
+   all (#118). A search cut short by that bound, or by a declined probe, leaves
+   the table in ``not_evaluated`` -- it is never reported as having no key.
 4. *Rank.* Uniqueness alone does not make a key -- an email or a name can be
    unique today by accident. Candidates are scored on generic conventions
    (identifier-like names, a name derived from the table, type, position; a
@@ -36,8 +39,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from itertools import combinations, islice
-from math import comb
+from itertools import combinations
 from typing import Any, Optional, Protocol, Sequence
 
 from .naming import singularize, split_identifier
@@ -95,6 +97,9 @@ class KeyProfile:
     #: and therefore legitimate targets for a foreign key, which is the whole reason
     #: they matter: FK inference aims at any candidate key, not only the PK.
     additional: dict[str, list[KeyCandidate]] = field(default_factory=dict)
+    #: What was searched for each table with no candidate, in words, so "no key"
+    #: never claims more than was checked (#118).
+    searched: dict[str, str] = field(default_factory=dict)
 
     def best(self, table: str) -> Optional[KeyCandidate]:
         found = self.candidates.get(table) or []
@@ -130,7 +135,8 @@ def _id_like(name: str) -> bool:
     if _CAMEL_ID.search(name):
         return True
     return any(
-        re.search(r"_(?:id|key|no|num|number|code)$|^uuid$", form) for form in _name_forms(name)
+        re.search(r"_(?:id|key|no|num|number|code)$|^(?:uuid|pk)$", form)
+        for form in _name_forms(name)
     )
 
 
@@ -144,9 +150,23 @@ def _table_names(table_name: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(names + tuple(_key_form(n) for n in names)))
 
 
+#: ``order_line_2``, ``payment_p2022_01``: a numbered copy or a partition of
+#: ``order_line`` / ``payment``, whose key it shares.
+_COPY_SUFFIX = re.compile(r"(?:_[a-z]*\d+)+$", re.I)
+
+
 def _own_id_names(table: Table) -> set[str]:
-    """``<table>_id`` and ``<table>id`` in every form of the table's name and its singular."""
-    return {f"{n}{sep}id" for n in _table_names(table.name) for sep in ("_", "")}
+    """``<table>_id`` and ``<table>id`` in every form of the table's name and its singular.
+
+    A numbered copy or partition (``order_line_2``, ``payment_p2022_01``) also owns
+    its original's key name (``OrderLineID``, ``payment_id``); without that, the copy's
+    own key reads as a reference to the original and loses to a combination (#118).
+    """
+    names = set(_table_names(table.name))
+    base = _COPY_SUFFIX.sub("", table.name)
+    if base and base != table.name:
+        names.update(_table_names(base))
+    return {f"{n}{sep}id" for n in names for sep in ("_", "")}
 
 
 def _names_a_table_id(name: str, table_names: set[str]) -> bool:
@@ -194,6 +214,39 @@ def _has_name_evidence(name: str, table: Table, table_names: set[str]) -> bool:
     return bool(_name_forms(name) & _own_id_names(table)) or _identifier(name, table_names)
 
 
+#: Words that make a column a date or a period: ``OrderYear``, ``Week``, ``Financial Year``.
+_PERIOD_WORDS = frozenset(
+    {"year", "yr", "month", "week", "quarter", "qtr", "period", "date", "day"}
+)
+
+
+def _date_like(col: Any) -> bool:
+    """A date or time by type, or a period by name (``Year``, ``Week``, ``OrderYear``)."""
+    if col.type_category == "temporal":
+        return True
+    return bool(set(_key_form(col.name).split("_")) & _PERIOD_WORDS)
+
+
+def _referenced_table(table: Table, name: str, references: dict[str, str]) -> Optional[str]:
+    """The *other* table ``name`` is named after (``<table>_id``), or ``None``.
+
+    A name that is also this table's own (``ACCOUNT_ID`` in ``ACCOUNTS``) is not a
+    reference. Every spelling of the column is compared, so ``Subject ID`` reads as
+    ``subject_id`` (#117).
+    """
+    forms = _name_forms(name)
+    if forms & _own_id_names(table):
+        return None
+    other = next((references[f] for f in sorted(forms) if f in references), None)
+    return other if other is not None and other != table.name else None
+
+
+def _named_after_a_table(table: Table, name: str, table_names: set[str]) -> bool:
+    """``Product`` in a schema with a ``products`` table: a reference by name alone."""
+    own = set(_table_names(table.name))
+    return any(f in table_names and f not in own for f in _name_forms(name))
+
+
 def _suitable(col: Any) -> bool:
     if col.type_category in _UNSUITABLE_CATEGORIES:
         return False
@@ -225,8 +278,8 @@ def _score_single(
     # relies on. Unique here usually means "one row per referenced thing" (one
     # event per contact in a small table), not that it identifies this table.
     # A name that is also this table's own (ACCOUNT vs ACCOUNTS) is not a reference.
-    referenced = next((references[f] for f in sorted(forms) if f in references), None)
-    if referenced is not None and referenced != table.name and not is_own:
+    referenced = _referenced_table(table, name, references)
+    if referenced is not None:
         score -= 0.2
         reasons.append(f"named after another table ({referenced}), so likely a reference to it")
     if is_own:
@@ -261,7 +314,8 @@ def profile_primary_keys(
     probe: KeyProbe,
     *,
     tables: Optional[Sequence[str]] = None,
-    max_pair_checks: int = 10,
+    max_pair_checks: int = 20,
+    max_key_columns: int = 3,
     find_additional_keys: bool = True,
 ) -> KeyProfile:
     """Propose primary keys for tables that declare none. Never mutates ``schema``.
@@ -270,6 +324,9 @@ def profile_primary_keys(
     already declare one, reported in :attr:`KeyProfile.additional`. Only columns whose
     name supports the claim are considered, and they are never proposed as primary
     keys — see :func:`_profile_additional_keys`.
+
+    ``max_pair_checks`` bounds the composite-key checks per table, combinations of
+    every size together; ``max_key_columns`` is the largest combination tried.
     """
     profile = KeyProfile()
     names = list(tables) if tables is not None else list(schema.tables)
@@ -305,7 +362,9 @@ def profile_primary_keys(
                 f"declares a UNIQUE key ({keys}), which FK inference already uses as a candidate key"
             )
             continue
-        _profile_table(table, probe, profile, max_pair_checks, references, table_names)
+        _profile_table(
+            table, probe, profile, max_pair_checks, max_key_columns, references, table_names
+        )
 
     # Second pass: tables that already declare a primary key. A declared surrogate key
     # does not mean there is no *other* unique column — and when children reference the
@@ -417,6 +476,7 @@ def _profile_table(
     probe: KeyProbe,
     profile: KeyProfile,
     max_pair_checks: int,
+    max_key_columns: int,
     references: dict[str, str],
     table_names: set[str],
 ) -> None:
@@ -436,49 +496,174 @@ def _profile_table(
         }[stopped]
         return
 
-    # 3. Composite keys, only when no single column qualifies.
-    if not found:
-        id_like = [c.name for _, c in usable if _identifier(c.name, table_names)]
-        total_pairs = comb(len(id_like), 2)
-        declined = False
-        for pair in islice(combinations(id_like, 2), max_pair_checks):
-            screened = probe.combo_stats(table.name, pair, sample=not whole_table_seen)
-            if screened is None:
+    # 3. Composite keys, when no single column is a convincing key (#118). A date, or
+    # a column named after another table, is often unique by accident in a small table:
+    # one attendance row per subject, one payment per day. Those do not stop the search.
+    by_name = {c.name: c for _, c in usable}
+    accidental = {
+        k.columns[0]
+        for k in found
+        if _date_like(by_name[k.columns[0]])
+        or _referenced_table(table, k.columns[0], references) is not None
+    }
+    convincing = [
+        k
+        for k in found
+        if k.columns[0] not in accidental
+        and (k.columns[0].lower() == "id" or _has_name_evidence(k.columns[0], table, table_names))
+    ]
+    if not convincing:
+        outcome = _search_composites(
+            table,
+            probe,
+            usable,
+            found,
+            accidental,
+            whole_table_seen,
+            max_pair_checks,
+            max_key_columns,
+            references,
+            table_names,
+        )
+        if isinstance(outcome, str):
+            # Cut short: "no key" would claim more than was checked. A single column
+            # found before the search still stands, as it did before the search existed.
+            if not found:
+                profile.not_evaluated[table.name] = outcome
+                return
+        else:
+            composites, searched = outcome
+            found.extend(composites)
+            if not found:
+                profile.searched[table.name] = searched
+
+    position = {c.name: i for i, c in enumerate(table.columns)}
+    found.sort(key=lambda k: (-k.score, len(k.columns), [position[c] for c in k.columns]))
+    profile.candidates[table.name] = found
+
+
+def _search_composites(
+    table: Table,
+    probe: KeyProbe,
+    usable: list[tuple[int, Column]],
+    singles: list[KeyCandidate],
+    accidental: set[str],
+    whole_table_seen: bool,
+    max_checks: int,
+    max_key_columns: int,
+    references: dict[str, str],
+    table_names: set[str],
+) -> "str | tuple[list[KeyCandidate], str]":
+    """The smallest unique combinations of key-like columns, or why the search stopped.
+
+    Columns taken: identifier-like, named after a table (``Product`` beside a
+    ``products`` table), or a date or period. Each combination needs at least one of
+    the first two kinds. A column unique on its own is left out -- a combination
+    containing it is not a key but a superkey -- unless its uniqueness looks
+    accidental. Combinations run smallest first and stop at the first size with a
+    hit; within a size, those without a date first, then by column position.
+
+    Returns ``(candidates, searched)``, ``searched`` saying in words what was tried,
+    or a "not evaluated" reason when a declined probe or ``max_checks`` cut it short.
+    """
+    unique_alone = {k.columns[0] for k in singles} - accidental
+    pool: list[tuple[int, str, bool]] = []  # (position, name, is a date or period)
+    for i, col in usable:
+        if col.name in unique_alone:
+            continue
+        if (
+            col.name.lower() == "id"
+            or _identifier(col.name, table_names)
+            or _referenced_table(table, col.name, references) is not None
+            or _named_after_a_table(table, col.name, table_names)
+        ):
+            pool.append((i, col.name, False))
+        elif _date_like(col):
+            pool.append((i, col.name, True))
+    names = ", ".join(n for _, n, _ in pool) or "none"
+    largest = min(max_key_columns, len(pool))
+    nothing_tried = (
+        "no single column is non-null and unique, and no combination was tried: one needs "
+        "two or more columns named like identifiers, after a table, or as a date or "
+        f"period, at least one of them not a date, and this table has: {names}"
+    )
+
+    found: list[KeyCandidate] = []
+    checks = 0
+    declined = False
+    tried_any = False
+    for size in range(2, largest + 1):
+        combos = sorted(
+            (c for c in combinations(pool, size) if not all(is_date for _, _, is_date in c)),
+            key=lambda c: (sum(is_date for _, _, is_date in c), [i for i, _, _ in c]),
+        )
+        for done, combo in enumerate(combos):
+            if checks >= max_checks:
+                if found:
+                    break
+                return (
+                    f"composite-key search stopped after {max_checks} checks, at {done} of "
+                    f"{len(combos)} combinations of {size} columns (from: {names}); raise "
+                    "max_pair_checks to search the rest"
+                )
+            checks += 1
+            tried_any = True
+            cols = tuple(n for _, n, _ in combo)
+            stats = probe.combo_stats(table.name, cols, sample=not whole_table_seen)
+            if stats is not None and _is_unique_non_null(stats) and not whole_table_seen:
+                stats = probe.combo_stats(table.name, cols, sample=False)
+            if stats is None:
                 declined = True
                 continue
-            if not _is_unique_non_null(screened):
+            if not _is_unique_non_null(stats):
                 continue
-            stats = screened
-            if not whole_table_seen:
-                full = probe.combo_stats(table.name, pair, sample=False)
-                if full is None:
-                    declined = True
-                    continue
-                if not _is_unique_non_null(full):
-                    continue
-                stats = full
-            reasons = [
-                "no single column is a key",
-                "pair is non-null and unique over every row",
-                "both columns named like identifiers",
-            ]
-            score = 0.6 if stats[0] >= MIN_CONVINCING_ROWS else 0.3
-            found.append(KeyCandidate(table.name, pair, score, stats[0], stats[2], tuple(reasons)))
+            found.append(_composite_candidate(table, combo, stats, bool(singles)))
+        if found:
+            break
 
-        # "No key" is a claim that every pair was checked. A declined probe or a
-        # search cut short by the bound is not evidence of absence.
-        if not found and declined:
-            profile.not_evaluated[table.name] = "probe declined during the composite-key search"
-            return
-        if not found and total_pairs > max_pair_checks:
-            profile.not_evaluated[table.name] = (
-                f"composite-key search stopped after {max_pair_checks} of {total_pairs} "
-                "identifier pairs; raise max_pair_checks to search the rest"
-            )
-            return
+    # "No key" is a claim that every combination was checked. A declined probe is
+    # not evidence of absence.
+    if not found and declined:
+        return "probe declined during the composite-key search"
+    if not tried_any:
+        return found, nothing_tried
+    sizes = "pair" if largest == 2 else f"combination of 2 to {largest}"
+    return found, (
+        f"no single column, and no {sizes} of these columns, is non-null and unique: {names}"
+    )
 
-    found.sort(key=lambda k: (-k.score, len(k.columns), k.columns))
-    profile.candidates[table.name] = found
+
+def _composite_candidate(
+    table: Table,
+    combo: tuple[tuple[int, str, bool], ...],
+    stats: ColumnStats,
+    singles_found: bool,
+) -> KeyCandidate:
+    rows = stats[0]
+    with_date = any(is_date for _, _, is_date in combo)
+    reasons = [
+        "no single column is a convincing key: the unique ones are dates, references to "
+        "other tables, or not named like a key"
+        if singles_found
+        else "no single column is a key",
+        "pair is non-null and unique over every row"
+        if len(combo) == 2
+        else f"these {len(combo)} columns together are non-null and unique over every row",
+    ]
+    if with_date:
+        score = 0.5
+        reasons.append("identifiers with a date or period, the shape of records over time")
+    else:
+        score = 0.6
+        reasons.append("every column named like an identifier or after a table")
+    if [i for i, _, _ in combo] == list(range(len(combo))):
+        score += 0.05
+        reasons.append("the table's leading columns")
+    if rows < MIN_CONVINCING_ROWS:
+        score *= 0.5
+        reasons.append(f"only {rows} rows: uniqueness is weak evidence")
+    cols = tuple(n for _, n, _ in combo)
+    return KeyCandidate(table.name, cols, round(score, 3), rows, stats[2], tuple(reasons))
 
 
 # ── Draft key overlay ────────────────────────────────────────────────────────
@@ -507,7 +692,8 @@ def draft_key_overlay(
     tables: Optional[Sequence[str]] = None,
     min_pk_score: float = 0.3,
     min_fk_confidence: float = 0.6,
-    max_pair_checks: int = 10,
+    max_pair_checks: int = 20,
+    max_key_columns: int = 3,
 ) -> DraftOverlay:
     """Propose primary and foreign keys as a draft overlay for human review.
 
@@ -528,7 +714,13 @@ def draft_key_overlay(
     from .fk_inference import infer_foreign_keys
     from .overlay import SUPPORTED_OVERLAY_VERSION, apply_key_overlay
 
-    profile = profile_primary_keys(schema, probe, tables=tables, max_pair_checks=max_pair_checks)
+    profile = profile_primary_keys(
+        schema,
+        probe,
+        tables=tables,
+        max_pair_checks=max_pair_checks,
+        max_key_columns=max_key_columns,
+    )
     draft = DraftOverlay(overlay={})
     specs: dict[str, dict[str, Any]] = {}
 
@@ -557,7 +749,9 @@ def draft_key_overlay(
     for tname, ranked in profile.candidates.items():
         best = ranked[0] if ranked else None
         if best is None:
-            draft.no_key_proposed[tname] = "no column or column pair is non-null and unique"
+            draft.no_key_proposed[tname] = profile.searched.get(
+                tname, "no column or combination of columns is non-null and unique"
+            )
             continue
         if best.score < min_pk_score:
             draft.no_key_proposed[tname] = (
