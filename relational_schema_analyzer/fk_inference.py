@@ -369,26 +369,38 @@ def infer_foreign_keys(
 
     checks_values = sampler is not None and opts.sample_overlap is not False
     single: list[InferredForeignKey] = []
+    shared: list[InferredForeignKey] = []
     for table_name, table in schema.tables.items():
         pk_set = set(table.primary_key)
         for col in table.columns:
-            if col.name in pk_set and len(table.primary_key) == 1:
-                # Skip single-column PKs — they are the referenced side,
-                # not a FK origin (a table's lone PK very rarely *also*
-                # points somewhere else).
+            # A table's lone key is usually the referenced side, never an origin. But a
+            # one-to-one extension, a subtype or one slice of a combined table is keyed by
+            # the very column that points at the other table (#122). Only values can say
+            # which way such a link points -- `customer_details -> customers` and
+            # `rental_archive -> rental` read alike -- so it is tried only when they are
+            # sampled, and not for a generic name (`id`) or one naming its own table.
+            lone_key = col.name in pk_set and len(table.primary_key) == 1
+            if lone_key and not (
+                checks_values and _lone_key_may_point_elsewhere(schema, table_name, col.name, opts)
+            ):
                 continue
             if _column_is_covered_by_declared_fk(col.name, table_name, declared_index):
                 continue
-            single.extend(
-                _candidates_for_column(
-                    schema,
-                    table_name,
-                    col,
-                    key_index,
-                    opts,
-                    checks_values=checks_values,
-                )
+            found = _candidates_for_column(
+                schema,
+                table_name,
+                col,
+                key_index,
+                opts,
+                checks_values=checks_values,
+                # Values choose among the tables keyed by the same name; the usual
+                # cut before sampling would keep whichever three come first.
+                max_targets=_SHARED_KEY_MAX_TARGETS if lone_key else None,
             )
+            if lone_key:
+                shared.extend(c for c in found if c.method != "role_name")
+            else:
+                single.extend(found)
 
     # Composite pass: group single-column candidates sharing (table, foreign_table)
     composite: list[InferredForeignKey] = []
@@ -396,10 +408,12 @@ def infer_foreign_keys(
         composite = _find_composite_candidates(schema, declared_index)
 
     # Sampler pass: adjust confidence on every candidate we still have.
-    all_candidates = single + composite
+    all_candidates = single + composite + shared
+    overlaps: dict[tuple[str, tuple[str, ...], str, tuple[str, ...]], float] = {}
     if sampler is not None and opts.sample_overlap is not False:
-        sampled = [_apply_sampler(c, sampler, opts) for c in all_candidates]
+        sampled = [_apply_sampler(c, sampler, opts, overlaps) for c in all_candidates]
         all_candidates = [c for c in sampled if c is not None]
+    all_candidates = _resolve_shared_keys(schema, all_candidates, overlaps)
 
     # Value search (#80), for columns no name rule reached. Its candidates carry their
     # overlap already, so they skip the sampler pass above.
@@ -421,6 +435,91 @@ def infer_foreign_keys(
 #: this only breaks ties in favour of the PK when both are plausible — it must not
 #: push an otherwise-solid candidate under ``min_confidence``.
 _UNIQUE_TARGET_PENALTY = 0.05
+
+#: A reference made of the origin's own key must hold at least this share of its values
+#: in the other table (#122): a key that is a reference is a subset of its target.
+_SHARED_KEY_MIN_OVERLAP = 0.9
+#: How many tables keyed by the same name one lone key is sampled against (#122).
+_SHARED_KEY_MAX_TARGETS = 20
+#: ``order_line_2``, ``payment_p2022_01``: a numbered copy or a partition, whose key is
+#: its original's (the same rule key profiling uses).
+_COPY_OR_PARTITION_SUFFIX = re.compile(r"(?:_[a-z]*\d+)+$", re.I)
+
+
+def _lone_key_may_point_elsewhere(
+    schema: Schema, table_name: str, column: str, opts: "InferenceOptions"
+) -> bool:
+    """May ``table_name``'s lone key ``column`` be a reference to another table (#122)?
+
+    Not when its name is generic (``id``), and not when it is named after its own table,
+    or after the original of a numbered copy or partition (``OrderLineID`` in
+    ``order_line_2``): that is the table's own identifier, the referenced side.
+    """
+    if column.lower() in opts.generic_pk_names:
+        return False
+    named = _tables_named_in(schema, column, table_name)
+    base = _COPY_OR_PARTITION_SUFFIX.sub("", table_name)
+    own = {table_name.lower(), base.lower()}
+    return not any(t.lower() in own for t in named)
+
+
+def _fk_id(c: "InferredForeignKey") -> tuple[str, tuple[str, ...], str, tuple[str, ...]]:
+    return (c.table, tuple(c.columns), c.foreign_table, tuple(c.foreign_columns))
+
+
+def _references_own_key(schema: Schema, c: "InferredForeignKey") -> bool:
+    """Are ``c``'s columns exactly its origin table's primary key?"""
+    local = schema.tables.get(c.table)
+    return (
+        local is not None
+        and bool(local.primary_key)
+        and {x.lower() for x in c.columns} == {x.lower() for x in local.primary_key}
+    )
+
+
+def _resolve_shared_keys(
+    schema: Schema,
+    candidates: list["InferredForeignKey"],
+    overlaps: dict[tuple[str, tuple[str, ...], str, tuple[str, ...]], float],
+) -> list["InferredForeignKey"]:
+    """Decide which way a reference between two tables keyed alike points (#122).
+
+    For a candidate made of its origin's own key, the values decide, when they were
+    sampled: it is kept only if at least :data:`_SHARED_KEY_MIN_OVERLAP` of its values
+    are found in the other table, and only if the opposite direction holds less. When
+    both sides hold the same values, both directions stay, and the evidence says the
+    data cannot tell them apart. A candidate whose values were not sampled is left as
+    the name rules made it.
+    """
+    measured = {
+        (frozenset(x.lower() for x in c.columns), c.table, c.foreign_table): overlaps[_fk_id(c)]
+        for c in candidates
+        if _fk_id(c) in overlaps
+    }
+    out: list[InferredForeignKey] = []
+    for c in candidates:
+        avg = overlaps.get(_fk_id(c))
+        if avg is None or not _references_own_key(schema, c):
+            out.append(c)
+            continue
+        if avg < _SHARED_KEY_MIN_OVERLAP:
+            continue
+        cols = frozenset(x.lower() for x in c.foreign_columns)
+        reverse = measured.get((cols, c.foreign_table, c.table))
+        if reverse is not None and reverse > avg:
+            continue
+        if reverse is not None and reverse >= _SHARED_KEY_MIN_OVERLAP:
+            note = (
+                f"'{c.table}' and '{c.foreign_table}' hold the same key values: one to one, "
+                "and the data cannot say which way it points"
+            )
+        else:
+            note = (
+                f"'{c.table}' shares its key with '{c.foreign_table}', which holds its key "
+                "values, so the reference points there"
+            )
+        out.append(c.model_copy(update={"evidence": [*c.evidence, note]}))
+    return out
 
 
 def _single_column_candidate_keys(table: Table) -> list[tuple[str, bool]]:
@@ -576,6 +675,7 @@ def _candidates_for_column(
     opts: InferenceOptions,
     *,
     checks_values: bool = False,
+    max_targets: Optional[int] = None,
 ) -> list[InferredForeignKey]:
     """Produce single-column FK candidates that column ``col`` could be.
 
@@ -699,7 +799,7 @@ def _candidates_for_column(
         if prior is None or cand.confidence > prior.confidence:
             best[cand.foreign_table] = cand
     candidates = sorted(best.values(), key=lambda c: c.confidence, reverse=True)
-    return candidates[: opts.max_candidates_per_column]
+    return candidates[: max_targets or opts.max_candidates_per_column]
 
 
 #: A trailing ordinal: ``home_player_1``, ``atom_id2``. Several columns playing the same
@@ -1490,7 +1590,10 @@ def _find_composite_candidates(
 
 
 def _apply_sampler(
-    c: InferredForeignKey, sampler: Sampler, opts: InferenceOptions
+    c: InferredForeignKey,
+    sampler: Sampler,
+    opts: InferenceOptions,
+    record: Optional[dict[tuple[str, tuple[str, ...], str, tuple[str, ...]], float]] = None,
 ) -> Optional[InferredForeignKey]:
     """Invoke the sampler for each (local, foreign) column pair and fold
     the result into the candidate's confidence score.
@@ -1525,6 +1628,8 @@ def _apply_sampler(
         return c
 
     avg = sum(scores) / len(scores)
+    if record is not None:
+        record[_fk_id(c)] = avg  # read by _resolve_shared_keys (#122)
     # Issue #12: say so when the match needed case/whitespace normalization. The
     # candidate is still proposed — it is almost always right — but a reviewer
     # deciding whether to trust it should see that the raw values do not match.
