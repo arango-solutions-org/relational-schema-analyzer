@@ -131,12 +131,14 @@ def test_a_single_null_disqualifies_a_column(env):
     assert profile_primary_keys(schema, _probe(conn), tables=["NULLY"]).candidates["NULLY"] == []
 
 
-def test_tiny_tables_are_reported_but_discounted(env):
+def test_tiny_tables_are_reported_and_say_so(env):
+    # TINY has one column, so nothing else could be its key: three rows do not halve the
+    # score (#125). Tables with several unique columns still are discounted; see
+    # tests/test_key_profiling_small_tables.py.
     schema, conn = env
     best = profile_primary_keys(schema, _probe(conn), tables=["TINY"]).best("TINY")
     assert best.columns == ("THING_ID",)
-    assert best.score < 0.5
-    assert any("only 3 rows" in r for r in best.reasons)
+    assert "only 3 rows, but it is the only column that could be a key" in best.reasons
 
 
 def test_declared_empty_and_unknown_tables_are_reported_not_guessed(env):
