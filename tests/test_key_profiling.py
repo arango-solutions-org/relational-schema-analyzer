@@ -13,6 +13,7 @@ from relational_schema_analyzer.key_profiling import (  # noqa: E402
     _id_like,
     profile_primary_keys,
 )
+from relational_schema_analyzer.types import Column, Schema, Table  # noqa: E402
 
 _GEN = "FROM TABLE(GENERATOR(ROWCOUNT => {n}))"
 _DDL = [
@@ -90,6 +91,27 @@ def test_the_identifier_outranks_columns_unique_by_accident(env):
     best = profile.best("CUSTOMERS")
     assert "named after its table (CUSTOMERS -> CUSTOMER_ID)" in best.reasons
     assert best.rows == 50 and best.distinct == 50
+
+
+def test_a_bare_code_outranks_an_integer_unique_by_accident():
+    # fakesnow types every INT as a decimal, so the integer bonus needs a schema by hand.
+    columns = [
+        Column(name="Name", data_type="text", type_category="string"),
+        Column(name="Code", data_type="text", type_category="string"),
+        Column(name="Population", data_type="integer", type_category="integer"),
+    ]
+    schema = Schema(tables={"country": Table(name="country", columns=columns)})
+
+    class AllUnique:
+        limit = 100
+
+        def column_stats(self, table, names, *, sample):
+            return {n: (20, 20, 20) for n in names}
+
+        def combo_stats(self, table, names, *, sample):
+            return (20, 20, 20)
+
+    assert profile_primary_keys(schema, AllUnique()).best("country").columns == ("Code",)
 
 
 def test_floats_booleans_and_duplicates_are_never_candidates(env):
@@ -172,6 +194,8 @@ def test_profiling_never_mutates_the_schema(env):
         ("ORDER_NO", True),
         ("accountId", True),
         ("uuid", True),
+        ("Code", True),
+        ("ZIPCODE", False),
         ("PAID", False),
         ("GRID", False),
         ("VALID", False),

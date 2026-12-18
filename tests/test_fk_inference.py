@@ -2069,6 +2069,50 @@ class TestRoleNamedKeys:
         assert infer_foreign_keys(_schema(self._with("employees", "backup_employees_id"))) == []
 
 
+class TestTableNamed:
+    @staticmethod
+    def _keyed(name: str, key: str = "code") -> Table:
+        return _tbl(name, [(key, "text", False, True)], pk=[key])
+
+    @staticmethod
+    def _with(table: str, *cols: str) -> Table:
+        return _tbl(table, [("id", "integer", False, True), *((c, "text", True, False) for c in cols)], pk=["id"])
+
+    def test_a_column_named_for_a_table(self):
+        (fk,) = infer_foreign_keys(_schema(self._keyed("country"), self._with("city", "Country")))
+        assert (fk.foreign_table, fk.foreign_columns, fk.method) == ("country", ["code"], "table_name")
+        assert fk.confidence == pytest.approx(0.6)  # 0.5, plus identical types
+        assert "named for table 'country'" in fk.evidence[0]
+
+    def test_a_plural_table_and_numbered_columns(self):
+        fks = infer_foreign_keys(_schema(self._keyed("teams", "id"), self._with("match", "team_1", "team_2")))
+        assert sorted((fk.columns[0], fk.foreign_table, fk.method) for fk in fks) == [
+            ("team_1", "teams", "table_name"),
+            ("team_2", "teams", "table_name"),
+        ]
+
+    def test_any_other_rule_wins(self):
+        # `economy` is keyed by `country`, so the key-name rule matches `city.country` first
+        # and `country` itself is never proposed: the known limit of running last.
+        fks = infer_foreign_keys(
+            _schema(self._keyed("country"), self._keyed("economy", "country"), self._with("city", "country"))
+        )
+        assert [(fk.foreign_table, fk.method) for fk in fks if fk.table == "city"] == [("economy", "pk_name_match")]
+
+    def test_a_plural_name_is_a_count_not_a_key(self):
+        hotels = _tbl("hotels", [("id", "integer", False, True), ("rooms", "integer", True, False)], pk=["id"])
+        rooms = _tbl("rooms", [("id", "integer", False, True)], pk=["id"])
+        assert infer_foreign_keys(_schema(hotels, rooms)) == []
+
+    def test_a_name_that_names_no_table_finds_nothing(self):
+        assert infer_foreign_keys(_schema(self._keyed("country"), self._with("city", "region"))) == []
+
+    def test_its_own_table_is_never_the_target(self):
+        # Same type on both sides, so only the self-table check can refuse it.
+        country = _tbl("country", [("code", "text", False, True), ("country", "text", True, False)], pk=["code"])
+        assert infer_foreign_keys(_schema(country)) == []
+
+
 class _Overlaps:
     """A sampler answering from a table of overlaps; anything unlisted overlaps 0.0."""
 
