@@ -2092,15 +2092,25 @@ class TestTableNamed:
         ]
 
     def test_any_other_rule_wins(self):
-        country = _tbl("country", [("country_id", "text", False, True)], pk=["country_id"])
-        (fk,) = infer_foreign_keys(_schema(country, self._with("city", "country_id")))
-        assert fk.method == "name_suffix"
+        # `economy` is keyed by `country`, so the key-name rule matches `city.country` first
+        # and `country` itself is never proposed: the known limit of running last.
+        fks = infer_foreign_keys(
+            _schema(self._keyed("country"), self._keyed("economy", "country"), self._with("city", "country"))
+        )
+        assert [(fk.foreign_table, fk.method) for fk in fks if fk.table == "city"] == [("economy", "pk_name_match")]
+
+    def test_a_plural_name_is_a_count_not_a_key(self):
+        hotels = _tbl("hotels", [("id", "integer", False, True), ("rooms", "integer", True, False)], pk=["id"])
+        rooms = _tbl("rooms", [("id", "integer", False, True)], pk=["id"])
+        assert infer_foreign_keys(_schema(hotels, rooms)) == []
 
     def test_a_name_that_names_no_table_finds_nothing(self):
         assert infer_foreign_keys(_schema(self._keyed("country"), self._with("city", "region"))) == []
 
     def test_its_own_table_is_never_the_target(self):
-        assert infer_foreign_keys(_schema(self._with("country", "country"))) == []
+        # Same type on both sides, so only the self-table check can refuse it.
+        country = _tbl("country", [("code", "text", False, True), ("country", "text", True, False)], pk=["code"])
+        assert infer_foreign_keys(_schema(country)) == []
 
 
 class _Overlaps:

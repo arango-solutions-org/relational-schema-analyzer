@@ -687,7 +687,7 @@ def _candidates_for_column(
     # existing proposal moves.
     if not candidates:
         candidates = _role_named_candidates(schema, table_name, col, key_index)
-    # A column named just for a table (`city.country` -> `country`), last for the same
+    # A column named just for a table (`claims.encounter` -> `encounters`), last for the same
     # reason.
     if not candidates:
         candidates = _table_named_candidates(schema, table_name, col)
@@ -726,14 +726,20 @@ _TABLE_NAME_BASE = 0.5
 def _table_named_candidates(schema: Schema, table_name: str, col: Column) -> list[InferredForeignKey]:
     """A column whose whole name, less any ordinal, names another table.
 
-    ``city.country`` holds a ``country`` key, ``claims.encounter`` an ``encounters``
-    one, and ``borders.country1`` and ``country2`` both point at ``country``. Patterns
+    ``claims.encounter`` holds an ``encounters`` key, and ``match.team_1`` and
+    ``team_2`` both point at ``team``. Tried only when no other rule matched, so a
+    sibling keyed by the same name (``economy.country``) keeps ``city.country`` from
+    reaching ``country``. Patterns
     1–4 need an ``_id`` or a key's own name, so none of these was proposed. The target
     is each single-column key of the named table; the type check and the scores decide
     between a surrogate and a natural key, as they do for pattern 1.
     """
     name = _ORDINAL.sub("", _CAMEL_BOUNDARY.sub("_", col.name).lower())
     if not name or name in ("id", "uuid", "pk", "key"):
+        return []
+    # A plural name counts or lists (`langs.pages`, `hotels.rooms`); it rarely holds
+    # one key.
+    if _singularize(name) != name:
         return []
     out: list[InferredForeignKey] = []
     for foreign_table, foreign_col, is_pk, table_prefix in _candidate_tables_for_prefix(
