@@ -33,7 +33,7 @@ from typing import Any, Iterator, Optional
 
 import polars as pl
 
-from ..dump_reader import DumpReader, header_names
+from ..dump_reader import DumpReader, header_renames
 from ..log import get_logger
 from ..naming import singularize
 from ..bitemporal import FILE
@@ -192,8 +192,10 @@ class CsvConnector:
                 has_header=self.has_header,
                 n_rows=self.sample_rows,
                 infer_schema_length=self.sample_rows,
-                new_columns=header_names(path, self.delimiter, self.has_header),
             )
+            renames = header_renames(path, self.delimiter, self.has_header)
+            if renames:
+                frame = frame.rename(renames)
         except Exception as e:  # noqa: BLE001
             logger.error("csv_introspect_failed", path=str(path), error=str(e))
             raise RuntimeError(f"Failed to read CSV header for '{table_name}': {e}")

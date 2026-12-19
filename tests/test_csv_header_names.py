@@ -12,11 +12,12 @@ import pytest
 pytest.importorskip("polars")
 
 from relational_schema_analyzer.connectors.csv_source import CsvConnector, CsvSession  # noqa: E402
-from relational_schema_analyzer.dump_reader import DumpReader, header_names  # noqa: E402
+from relational_schema_analyzer.dump_reader import DumpReader, header_renames  # noqa: E402
 from relational_schema_analyzer.fk_inference import CsvValueSampler  # noqa: E402
 
 ODD = 'odd "name"'
-# The header as a file writes it: the field is quoted and its quote doubled.
+# Polars's name for it, and how a CSV header writes it: quoted, quote doubled.
+POLARS_ODD = 'odd ""name""'
 ODD_CSV = '"odd ""name"""'
 
 
@@ -31,51 +32,52 @@ def _write(folder, name: str, text: str, encoding: str = "utf-8"):
 
 def test_a_doubled_quote_in_the_header_is_one_quote(tmp_path):
     path = _write(tmp_path, "t.csv", f"id,{ODD_CSV},plain\n1,a,x\n")
-    assert header_names(path) == ["id", ODD, "plain"]
+    assert header_renames(path) == {POLARS_ODD: ODD}
 
 
-def test_nothing_to_correct_gives_none(tmp_path):
-    """``None`` is Polars's own default, so a plain file reads exactly as before."""
+def test_nothing_to_rename_is_empty(tmp_path):
     plain = _write(tmp_path, "plain.csv", "id,name\n1,a\n")
-    assert header_names(plain) is None
-    assert header_names(plain, has_header=False) is None
+    assert header_renames(plain) == {}
 
 
 def test_no_header_row_is_left_alone(tmp_path):
     path = _write(tmp_path, "t.csv", f"{ODD_CSV},b\n1,2\n")
-    assert header_names(path, has_header=False) is None
+    assert header_renames(path, has_header=False) == {}
 
 
 def test_a_repeated_name_keeps_the_suffix_polars_gives_it(tmp_path):
     path = _write(tmp_path, "t.csv", f"{ODD_CSV},a,a,{ODD_CSV}\n1,2,3,4\n")
-    assert header_names(path) == [ODD, "a", "a_duplicated_0", f"{ODD}_duplicated_0"]
+    assert header_renames(path) == {
+        POLARS_ODD: ODD,
+        f"{POLARS_ODD}_duplicated_0": f"{ODD}_duplicated_0",
+    }
 
 
 def test_a_doubled_quote_outside_quotes_is_kept(tmp_path):
     """Only a quoted field escapes quotes; ``a""b`` unquoted means two quote characters."""
     path = _write(tmp_path, "t.csv", 'id,a""b\n1,2\n')
-    assert header_names(path) is None
+    assert header_renames(path) == {}
 
 
 def test_other_delimiters_byte_order_marks_and_line_breaks(tmp_path):
     semi = _write(tmp_path, "semi.csv", f"id;{ODD_CSV}\n1;2\n")
-    assert header_names(semi, separator=";") == ["id", ODD]
+    assert header_renames(semi, separator=";") == {POLARS_ODD: ODD}
     bom = _write(tmp_path, "bom.csv", f"\ufeffid,{ODD_CSV}\n1,2\n")
-    assert header_names(bom) == ["id", ODD]
+    assert header_renames(bom) == {POLARS_ODD: ODD}
     broken = _write(tmp_path, "nl.csv", 'id,"two ""line""\nname"\n1,2\n')
-    assert header_names(broken) == ["id", 'two "line"\nname']
+    assert header_renames(broken) == {'two ""line""\nname': 'two "line"\nname'}
 
 
-def test_a_correction_that_would_repeat_a_name_falls_back_to_polars(tmp_path):
-    """Polars cannot take two columns with one name, so its own names stand."""
+def test_a_rename_that_would_repeat_a_name_is_not_made(tmp_path):
+    """Polars cannot hold two columns with one name, so its own names stand."""
     path = _write(tmp_path, "t.csv", '"a""b",a"b\n1,2\n')
-    assert header_names(path) is None
+    assert header_renames(path) == {}
 
 
-def test_an_unreadable_or_missing_file_gives_none(tmp_path):
-    assert header_names(tmp_path / "missing.csv") is None
+def test_an_unreadable_or_missing_file_is_empty(tmp_path):
+    assert header_renames(tmp_path / "missing.csv") == {}
     latin = _write(tmp_path, "latin.csv", f"id,{ODD_CSV},caf\u00e9\n1,2,3\n", encoding="latin-1")
-    assert header_names(latin) is None
+    assert header_renames(latin) == {}
 
 
 # ── Every reader gives the same, correct name ───────────────────────
@@ -112,7 +114,7 @@ def test_the_sampler_finds_the_column_by_that_name(folder):
 
 def test_the_sampler_still_finds_a_column_by_its_old_name(folder):
     """A schema saved before #132, or r2g's own Polars reader, holds the escaped name."""
-    old = 'odd ""name""'
+    old = POLARS_ODD
     sampler = CsvValueSampler(str(folder), limit=1000)
     assert sampler("people", old, "teams", ODD) == 1.0
     assert sampler("people", ODD, "teams", old) == 1.0
