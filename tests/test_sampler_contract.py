@@ -289,8 +289,14 @@ class TestKeyProbeCoverage:
     adding or omitting a probe is a decision someone makes, not something that drifts.
     """
 
-    #: Samplers that implement KeyProbe today.
-    KEY_PROBE_CAPABLE = {"SnowflakeValueSampler", "PostgresValueSampler"}
+    #: Samplers that implement KeyProbe today. DuckDB and SQLite (one class) since #18's
+    #: DuckDB part: DuckDB is the engine this project uses for files.
+    KEY_PROBE_CAPABLE = {
+        "SnowflakeValueSampler",
+        "PostgresValueSampler",
+        "DuckDbValueSampler",
+        "SqliteValueSampler",
+    }
 
     @pytest.mark.parametrize("name", sorted(SAMPLER_REGISTRY))
     def test_key_probe_support_matches_the_record(self, name):
