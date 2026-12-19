@@ -33,7 +33,7 @@ from typing import Any, Iterator, Optional
 
 import polars as pl
 
-from ..dump_reader import DumpReader
+from ..dump_reader import DumpReader, header_names
 from ..log import get_logger
 from ..naming import singularize
 from ..bitemporal import FILE
@@ -192,6 +192,7 @@ class CsvConnector:
                 has_header=self.has_header,
                 n_rows=self.sample_rows,
                 infer_schema_length=self.sample_rows,
+                new_columns=header_names(path, self.delimiter, self.has_header),
             )
         except Exception as e:  # noqa: BLE001
             logger.error("csv_introspect_failed", path=str(path), error=str(e))

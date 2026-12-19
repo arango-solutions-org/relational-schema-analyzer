@@ -3129,8 +3129,15 @@ class CsvValueSampler(_Governed):
         ``limit`` rows unless ``bounded=False``; a Polars frame, or ``None`` if unreadable.
 
         r2g's ``CsvValueSampler`` subclass calls this too.
+
+        A header with a doubled quote is read under its correct name (#132). A
+        column asked for by the name Polars gave it before that fix, as a schema
+        saved earlier or a caller with its own Polars reader would hold, is
+        still found and comes back under the name it was asked for.
         """
         import polars as pl
+
+        from .dump_reader import header_corrections
 
         if not self.directory.is_dir():
             if self._connect_error is None:
@@ -3149,15 +3156,26 @@ class CsvValueSampler(_Governed):
         self.queries_run += 1
 
         def read() -> Any:
-            return pl.read_csv(
+            fix = header_corrections(path, self.delimiter, self.has_header)
+            wanted, back = list(columns), {}
+            if fix is not None:
+                known = set(fix[1])
+                old_names = {old: new for old, new in zip(*fix) if old != new}
+                for i, name in enumerate(wanted):
+                    if name not in known and name in old_names:
+                        wanted[i] = old_names[name]
+                        back[old_names[name]] = name
+            frame = pl.read_csv(
                 str(path),
                 separator=self.delimiter,
                 has_header=self.has_header,
-                columns=columns,
+                new_columns=fix[1] if fix else None,
+                columns=wanted,
                 n_rows=self.limit if bounded else None,
                 infer_schema_length=0,  # read everything as Utf8 (raw text)
                 null_values=list(self.null_values) or None,
             )
+            return frame.rename(back) if back else frame
 
         try:
             frame = self._within_timeout(read)
