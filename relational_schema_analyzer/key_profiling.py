@@ -41,10 +41,13 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from itertools import combinations
-from typing import Any, Optional, Protocol, Sequence
+from typing import TYPE_CHECKING, Any, Optional, Protocol, Sequence
 
 from .naming import singularize, split_identifier
 from .types import Column, Schema, Table
+
+if TYPE_CHECKING:  # fk_inference imports this module, so only for the annotation
+    from .fk_inference import InferenceOptions
 
 ColumnStats = tuple[int, int, int]
 """``(rows, non_null, distinct)`` for one column over the probed rows."""
@@ -745,6 +748,7 @@ def draft_key_overlay(
     min_fk_confidence: float = 0.6,
     max_pair_checks: int = 20,
     max_key_columns: int = 3,
+    fk_options: Optional[InferenceOptions] = None,
 ) -> DraftOverlay:
     """Propose primary and foreign keys as a draft overlay for human review.
 
@@ -759,6 +763,13 @@ def draft_key_overlay(
        keys applied* -- without them a key-less source gives inference no
        targets. When ``sampler`` is given (``probe`` usually doubles as it),
        value overlap adjusts confidence and a zero overlap vetoes the candidate.
+       ``fk_options`` is passed to inference as it is. With ``search_by_values`` on
+       (and a ``sampler``) it also proposes keys whose name says nothing about the
+       target (#114): a source with no declared keys is where that search matters
+       most, and the draft is the only way such a source gets keys to search against.
+       Those finds always score 0.5 -- the value search ranks them under every name
+       match by design -- so ``min_fk_confidence`` does not apply to them: asking
+       for the search is asking for its finds.
     3. The draft is applied to a copy of ``schema`` before it is returned, so a
        draft that would not load is a bug here, never a surprise for the reviewer.
     """
@@ -839,8 +850,10 @@ def draft_key_overlay(
             },
         },
     )
-    for fk in infer_foreign_keys(keyed, sampler=sampler):
-        if fk.confidence < min_fk_confidence:
+    for fk in infer_foreign_keys(keyed, options=fk_options, sampler=sampler):
+        # A key found by values has a fixed confidence that only ranks it under name
+        # matches, so the cut-off would drop every one of them, silently (#114).
+        if fk.confidence < min_fk_confidence and fk.method != "value_overlap":
             continue
         table = keyed.tables[fk.table]
         if any(
