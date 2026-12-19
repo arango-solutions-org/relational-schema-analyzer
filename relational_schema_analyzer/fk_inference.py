@@ -111,6 +111,7 @@ from __future__ import annotations
 
 import functools
 import re
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal, Optional, Sequence, TypeVar, cast
 
@@ -2492,6 +2493,15 @@ class DuckDbValueSampler(_SqlSampler):
     Parameters are bound (DuckDB uses ``?``), identifiers are double-quoted, and any
     driver error is logged and surfaced as ``None`` so a failed measurement degrades
     to "not evaluated" rather than a wrong answer.
+
+    It also discovers keys from the data (``column_stats`` / ``combo_stats``, #18):
+    DuckDB is the engine this project uses for files, which declare no keys at all.
+    Key profiling runs whole-table counts, so it is governed like Postgres's:
+    ``max_queries`` caps the queries one sampler runs (later probes return ``None`` and
+    ``stats["budget_exhausted"]`` says so), and ``statement_timeout_s`` interrupts any
+    query that runs longer. An embedded engine has no server session to tag, so
+    ``query_tag`` is put on this sampler's log events instead. A failed connection is
+    attempted once per sampler, and ``stats["connect_failed"]`` reports it.
     """
 
     def __init__(
@@ -2500,15 +2510,39 @@ class DuckDbValueSampler(_SqlSampler):
         *,
         schema_name: str = "main",
         limit: int = 10_000,
+        max_queries: Optional[int] = None,
+        statement_timeout_s: Optional[int] = None,
+        query_tag: Optional[str] = None,
     ) -> None:
         from .connectors.duckdb_source import _DEFAULT_SCHEMA_SENTINELS
 
+        if max_queries is not None and int(max_queries) < 1:
+            raise ValueError("max_queries must be at least 1 (or None for no cap)")
+        if statement_timeout_s is not None and int(statement_timeout_s) < 1:
+            raise ValueError("statement_timeout_s must be at least 1 second (or None)")
         self.connection_string = connection_string
         self.schema_name = (
             "main" if schema_name in _DEFAULT_SCHEMA_SENTINELS else schema_name
         )
         self.limit = max(100, int(limit))
+        self.max_queries = None if max_queries is None else int(max_queries)
+        self.statement_timeout_s = None if statement_timeout_s is None else int(statement_timeout_s)
+        self.query_tag = query_tag
         self._conn = None
+        self._connect_error: Optional[str] = None
+        self.queries_run = 0
+        self.budget_exhausted = False
+
+    @property
+    def stats(self) -> dict[str, Any]:
+        """What the governor allowed -- the same keys :class:`PostgresValueSampler` reports."""
+        return {
+            "queries_run": self.queries_run,
+            "max_queries": self.max_queries,
+            "cache_hits": 0,
+            "budget_exhausted": self.budget_exhausted,
+            "connect_failed": self._connect_error is not None,
+        }
 
     def _conn_lazy(self):
         if self._conn is None:
@@ -2542,6 +2576,57 @@ class DuckDbValueSampler(_SqlSampler):
     def _fetch_first(self, conn: Any, query: str, params: tuple) -> Optional[tuple]:
         row = conn.execute(query, params).fetchone() if params else conn.execute(query).fetchone()
         return tuple(row) if row else None
+
+    def _row(self, query: str, params: tuple) -> Optional[tuple]:
+        """Run one governed query and return its first row, or ``None``.
+
+        ``None`` means "could not evaluate": budget spent, no connection, or the query
+        failed or was interrupted at ``statement_timeout_s``. Every probe goes through
+        here, so the budget counts all of them. Both engines stop a running query when
+        ``interrupt()`` is called from another thread, leave the connection usable, and
+        ignore an interrupt that arrives after the query has finished.
+        """
+        if self.max_queries is not None and self.queries_run >= self.max_queries:
+            if not self.budget_exhausted:
+                self.budget_exhausted = True
+                logger.warning(
+                    f"{self._log_name}_budget_exhausted",
+                    max_queries=self.max_queries,
+                    query_tag=self.query_tag,
+                    hint="remaining probes return None",
+                )
+            return None
+        if self._connect_error is not None:
+            return None
+        try:
+            conn = self._conn_lazy()
+        except Exception as err:  # noqa: BLE001
+            self._connect_error = _masked(self, err)
+            logger.warning(
+                f"{self._log_name}_connect_failed",
+                error=self._connect_error,
+                query_tag=self.query_tag,
+                hint="remaining probes return None without reconnecting",
+            )
+            return None
+        self.queries_run += 1
+        timer = None
+        if self.statement_timeout_s is not None:
+            timer = threading.Timer(self.statement_timeout_s, conn.interrupt)
+            timer.daemon = True
+            timer.start()
+        try:
+            return self._fetch_first(conn, query, params)
+        except Exception as err:  # noqa: BLE001
+            logger.warning(
+                f"{self._log_name}_query_failed",
+                error=_masked(self, err),
+                query_tag=self.query_tag,
+            )
+            return None
+        finally:
+            if timer is not None:
+                timer.cancel()
 
     def __call__(
         self,
@@ -2582,6 +2667,64 @@ class DuckDbValueSampler(_SqlSampler):
             return None if not row or row[0] is None else float(row[0])
 
         return self._two_pass(run)
+
+    # ── Key discovery (KeyProbe, #18) ──────────────────────────────
+    #
+    # The shape is Postgres's and Snowflake's: screen on the first ``limit`` rows (a
+    # duplicate or a NULL there rejects a column conclusively), then confirm survivors
+    # over the whole table (only a full count can say *yes*). ``None`` means "could not
+    # evaluate", which keeps a table in `not_evaluated` instead of calling it keyless.
+
+    def _key_source(self, table: str, cols: list[str], sample: bool) -> tuple[str, tuple]:
+        """The table, or its first ``limit`` rows of ``cols``, as a FROM item."""
+        if not sample:
+            return self._qt(table), ()
+        return f"(SELECT {', '.join(cols)} FROM {self._qt(table)} LIMIT ?) AS s", (self.limit,)
+
+    def column_stats(
+        self, table: str, columns: Sequence[str], *, sample: bool
+    ) -> Optional[dict[str, tuple[int, int, int]]]:
+        """``{column: (rows, non_null, distinct)}`` for every column, in one query."""
+        if not columns:
+            return {}
+        cols = [self._qi(c) for c in columns]
+        src, params = self._key_source(table, cols, sample)
+        parts = ["COUNT(*)"] + [f"COUNT({c}), COUNT(DISTINCT {c})" for c in cols]
+        row = self._row(f"SELECT {', '.join(parts)} FROM {src}", params)  # noqa: S608
+        if row is None:
+            return None
+        total = int(row[0])
+        return {
+            name: (total, int(row[1 + 2 * i]), int(row[2 + 2 * i]))
+            for i, name in enumerate(columns)
+        }
+
+    def combo_stats(
+        self, table: str, columns: Sequence[str], *, sample: bool
+    ) -> Optional[tuple[int, int, int]]:
+        """``(rows, rows with every column non-null, distinct non-null tuples)``.
+
+        One pass: group the rows by the columns, then count. A group with a NULL in it
+        counts its rows but is not a distinct key. Reading the sample once also means
+        all three numbers describe the same rows, which a ``LIMIT`` without ``ORDER BY``
+        read three times would not promise.
+        """
+        if not columns:
+            return None
+        cols = [self._qi(c) for c in columns]
+        src, params = self._key_source(table, cols, sample)
+        joined = ", ".join(cols)
+        every = " AND ".join(f"{c} IS NOT NULL" for c in cols)
+        n = self._qi("__rsa_rows")
+        row = self._row(
+            f"SELECT SUM({n}), SUM(CASE WHEN {every} THEN {n} ELSE 0 END), "  # noqa: S608
+            f"SUM(CASE WHEN {every} THEN 1 ELSE 0 END) "
+            f"FROM (SELECT {joined}, COUNT(*) AS {n} FROM {src} GROUP BY {joined}) AS g",
+            params,
+        )
+        if row is None:
+            return None
+        return int(row[0] or 0), int(row[1] or 0), int(row[2] or 0)
 
     # ── Denormalization probes ─────────────────────────────────────
 
@@ -2637,13 +2780,18 @@ class DuckDbValueSampler(_SqlSampler):
 class SqliteValueSampler(DuckDbValueSampler):
     """The DuckDB sampler's measurements, in SQLite's dialect, over a read-only file.
 
-    SQLite takes the same bound ``?`` parameters, double-quoted identifiers and
-    ``"main"."table"`` names, and supports ``COUNT(*) FILTER (WHERE ...)``; only the
-    casts, ``GREATEST`` and ``strpos`` differ, so those are all this class changes.
+    SQLite takes the same bound ``?`` parameters and ``main.table`` names, and supports
+    ``COUNT(*) FILTER (WHERE ...)``; only the identifier quoting, the casts,
+    ``GREATEST`` and ``strpos`` differ, so those are all this class changes.
     A SQLite file has one schema, so ``schema_name`` is always ``main``.
     """
 
     _log_name = "sqlite_sampler"
+    # Backticks, not double quotes: SQLite reads a double-quoted name that matches no
+    # column as a string literal, so a missing column measured as a constant instead
+    # of failing -- and a one-row table's constant even looked like a unique key (#18).
+    # A backtick-quoted name never falls back.
+    _qi = staticmethod(quote_backtick)
 
     def __init__(
         self,
@@ -2651,8 +2799,18 @@ class SqliteValueSampler(DuckDbValueSampler):
         *,
         schema_name: str = "main",
         limit: int = 10_000,
+        max_queries: Optional[int] = None,
+        statement_timeout_s: Optional[int] = None,
+        query_tag: Optional[str] = None,
     ) -> None:
-        super().__init__(connection_string, schema_name="main", limit=limit)
+        super().__init__(
+            connection_string,
+            schema_name="main",
+            limit=limit,
+            max_queries=max_queries,
+            statement_timeout_s=statement_timeout_s,
+            query_tag=query_tag,
+        )
 
     def _conn_lazy(self):
         if self._conn is None:
@@ -3252,10 +3410,11 @@ def create_value_sampler(
     """Build a value-overlap sampler for a source, or ``None`` if unsupported.
 
     ``max_queries`` / ``statement_timeout_s`` / ``query_tag`` govern the samplers
-    that support them -- Postgres and Snowflake, which are also the two that
-    implement key profiling (``column_stats`` / ``combo_stats``). Left as ``None``
-    they keep each sampler's own default: Postgres ungoverned, as it always was;
-    Snowflake governed by its built-in budget and timeout. Other samplers have no
+    that support them -- Postgres, Snowflake, DuckDB and SQLite, which are also the
+    ones that implement key profiling (``column_stats`` / ``combo_stats``). Left as
+    ``None`` they keep each sampler's own default: Postgres, DuckDB and SQLite
+    ungoverned, as they always were; Snowflake governed by its built-in budget and
+    timeout. Other samplers have no
     governor; a caller that needs one should check ``hasattr(sampler, "stats")``.
 
     PostgreSQL (incl. ``postgres`` / ``pg`` aliases) → :class:`PostgresValueSampler`,
@@ -3291,9 +3450,11 @@ def create_value_sampler(
     if key == "sqlserver":
         return SQLServerValueSampler(connection_string, schema_name=pg_schema, limit=limit)
     if key == "duckdb":
-        return DuckDbValueSampler(connection_string, schema_name=pg_schema, limit=limit)
+        return DuckDbValueSampler(
+            connection_string, schema_name=pg_schema, limit=limit, **governance
+        )
     if key == "sqlite":
-        return SqliteValueSampler(connection_string, limit=limit)
+        return SqliteValueSampler(connection_string, limit=limit, **governance)
     if key == "databricks":
         return DatabricksValueSampler(connection_string, schema_name=pg_schema, limit=limit)
     if key == "snowflake":
