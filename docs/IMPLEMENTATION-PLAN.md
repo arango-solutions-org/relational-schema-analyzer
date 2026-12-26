@@ -809,6 +809,51 @@ projection — the whole core (Phases 0–5) landed together in the first releas
     and Turtle and R2RML are byte-identical. arango-schema-analyzer has the same fix
     (its PR #79). Open PR #49 (OWL import) needs one test updated when it rebases.
 
+- **v0.20.0** — **keys discovered from the data on every engine.** A minor version because it
+  adds public API and changes which keys are proposed. Schema fingerprints are unchanged,
+  except for a CSV source whose header has a doubled quote: that column now gets its real
+  name, so its fingerprint changes once. r2g and AOE pin `<0.19.0` and move only when they
+  widen their range (r2g-arango#209, arango-ontoextract#78, now to `<0.21.0`). Step 3 of
+  "Open issues, in order", plus the fixes that came from running key profiling over keyless
+  Power BI projects (BI-Bench) and RelBench.
+  - *Key discovery on every engine* (#18, PRs #130, #131): MySQL, SQL Server, Databricks,
+    DuckDB, SQLite and CSV now implement `column_stats` / `combo_stats`, so
+    `profile_primary_keys` and `draft_key_overlay` run on every source. Every sampler is
+    governed: `max_queries`, `statement_timeout_s` and `query_tag`, passed through by
+    `create_value_sampler`; left as `None`, nothing changes. MySQL and SQL Server compare
+    values as bytes, never by a case-insensitive collation. Run live on MySQL 8.4 and SQL
+    Server 2022; Databricks not run against a warehouse.
+  - *MySQL sampler autocommits* (PR #131): it held a metadata lock on every table it read
+    until it closed, so an `ALTER TABLE` waited. The overlap probes did this too. A SQL
+    Server query timeout no longer kills the rest of the run: the sampler reconnects.
+  - *The draft can run the value search* (#114, PR #129):
+    `draft_key_overlay(fk_options=InferenceOptions(search_by_values=True))`. Its finds
+    score 0.5 and are not cut by `min_fk_confidence`. #114 stays open: on unseen projects 3
+    of 5 finds were right, so the search is not in `analyze`.
+  - *Key names in any spelling* (#117, PR #120): `Product Code`, `ScheduleCode`,
+    `Order No`, `Subject ID` are identifiers and references, as `product_code` was.
+  - *Composite keys* (#118, PR #121): searched when no single column is a convincing key,
+    with dates, columns named after a table, and up to three columns (`max_key_columns`,
+    `max_pair_checks` now 20 for all sizes). The "no key" reason says what was searched.
+    A unique first column without a key name (`sku`) and a calendar's `Date` beside
+    `Month Number` keep their key (review fixes).
+  - *A date unique by chance is listed, not proposed* (#119, PR #124), when the table has
+    columns named like keys; month and week numbers don't count as such.
+  - *A small table's only possible key keeps its full score* (#125, PR #126).
+  - *Tables keyed by the same columns* (#122, PR #123): with values, a table's lone key may
+    point at another table, and the values decide the direction. Not for date or period
+    keys, and not when three or more tables hold the same values.
+  - *The value search never compares text with a date key* (#127, PR #128).
+  - *CSV headers with a doubled quote* (#132, PR #133): `"odd ""name"""` is the column
+    `odd "name"` on every read; the sampler still finds a column by its old name.
+  - *Measured*: Chinook, Northwind and Pagila keys 36 → 37 of 47 (Northwind's
+    `employee_territories` pair); foreign keys unchanged from names, one more found with
+    values (BIRD `frpm -> schools`). BIRD keys are measured for the first time: 67 of 72.
+  - Follow-ups: #134 (period columns pointing at per-period summaries), #135 (`atom_id2`),
+    #136 (the harness compares keys in column order), #137 (CSV reads that time out);
+    arango-schema-analyzer#113 gets #122 and #127.
+  Verified: pytest 1796 passed, 57 skipped; ruff clean; mypy clean.
+
 - **v0.19.0** — **better foreign-key guesses, measured.** A minor version because it adds
   public API and changes which keys inference proposes. Every schema fingerprint is
   unchanged (it hashes the schema as read, before inference); the analysis bundle changes
@@ -957,7 +1002,7 @@ Planned next:
   `mcp.server.fastmcp` in favour of a new `MCPServer` API (FastMCP moved to its own package).
   `mcp_server.py` targets the 1.x FastMCP API. Porting it is a contained piece of work; until
   then the pin is what keeps the extra installable.
-- **v0.20.0 (target; was v0.19.0 until the foreign-key guesses release took that one,
+- **v0.21.0 (target; was v0.20.0 until the key discovery release took that one, v0.19.0 until the foreign-key guesses release took that one,
   v0.18.0 until the DuckDB and Databricks sessions release took that
   one, v0.17.0 until the OWL import release took that one, v0.16.0 until
   the credential-masking release took that one, v0.15.0
@@ -1065,7 +1110,7 @@ Planned next:
        the three databases; BIRD 0.991 and 0.963 (from 0.983 and 0.528 with sampling
        alone), its one wrong proposal the composite in #111. At most 773 sampler calls on
        any one database.
-  3. **Key discovery on every engine.**
+  3. **Key discovery on every engine: released in 0.20.0.**
      [#18](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/18)
      with [#59](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/59)
      item 4: share Postgres's and Snowflake's query budget and key-probe queries, then add
@@ -1095,8 +1140,8 @@ Planned next:
      [#14](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/14) each
      need step 2's measurement first.
 
-  Step 2 took 0.19.0, so BigQuery's target is now 0.20.0; it keeps that only if it ships
-  before step 4.
+  Steps 2 and 3 took 0.19.0 and 0.20.0, so BigQuery's target is now 0.21.0; it keeps that
+  only if it ships before step 4.
 - **Deferred findings, recorded so they survive the session that found them.** All came
   from reading [HelixDB/helix-foundry](https://github.com/HelixDB/helix-foundry) (October
   2026), which solves the same inference problem with the data already copied onto the
