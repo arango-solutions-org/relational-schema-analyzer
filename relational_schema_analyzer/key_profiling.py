@@ -335,7 +335,7 @@ def _score_single(
             c.name
             for c in table.columns
             if c.name != name
-            and c.type_category != "temporal"
+            and not _date_like(c)
             and _suitable(c)
             and _key_like(table, c.name, references, table_names)
         ]
@@ -565,11 +565,20 @@ def _profile_table(
         if _date_like(by_name[k.columns[0]])
         or _referenced_table(table, k.columns[0], references) is not None
     }
+    # A unique first column that is not descriptive (`sku`, a text code) is how a table
+    # usually leads with its key, even without a key-like name; a pair of identifiers
+    # unique by chance must not displace it. Columns unique by accident (`Qty`,
+    # `Attended`) are rarely first.
+    first = table.columns[0].name if table.columns else None
     convincing = [
         k
         for k in found
         if k.columns[0] not in accidental
-        and (k.columns[0].lower() == "id" or _has_name_evidence(k.columns[0], table, table_names))
+        and (
+            k.columns[0].lower() == "id"
+            or _has_name_evidence(k.columns[0], table, table_names)
+            or (k.columns[0] == first and not _DESCRIPTIVE.search(k.columns[0]))
+        )
     ]
     if not convincing:
         outcome = _search_composites(
@@ -630,10 +639,13 @@ def _search_composites(
     for i, col in usable:
         if col.name in unique_alone:
             continue
-        if _key_like(table, col.name, references, table_names):
-            pool.append((i, col.name, False))
-        elif _date_like(col):
+        # Dates and periods first: `Month Number`, `WeekNo` read as identifiers by their
+        # suffix, but they are parts of a date, and pairing one with a unique date gives
+        # a superkey of the date, not a key.
+        if _date_like(col):
             pool.append((i, col.name, True))
+        elif _key_like(table, col.name, references, table_names):
+            pool.append((i, col.name, False))
     names = ", ".join(n for _, n, _ in pool) or "none"
     largest = min(max_key_columns, len(pool))
     nothing_tried = (
