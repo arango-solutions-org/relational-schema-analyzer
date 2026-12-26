@@ -135,6 +135,19 @@ def test_a_calendar_keeps_its_date_as_the_key():
     assert draft.primary_keys["calendar"].columns == ("Date",)
 
 
+def test_month_and_week_numbers_do_not_mark_a_calendars_date_down():
+    # `Month Number` and `WeekNo` end like identifiers, but they are parts of the date.
+    rows = {
+        "calendar": [
+            {**r, "Month Number": str(i // 5 + 1), "WeekNo": str(i // 7 + 1)}
+            for i, r in enumerate(_CALENDAR)
+        ]
+    }
+    draft = draft_key_overlay(_schema(rows), _RowsProbe(rows))
+    assert draft.primary_keys["calendar"].columns == ("Date",)
+    assert not any("named like keys" in r for r in draft.primary_keys["calendar"].reasons)
+
+
 def test_a_date_named_like_a_key_is_not_marked_down():
     rows = {
         "store_days": [

@@ -325,7 +325,7 @@ def _score_single(
             c.name
             for c in table.columns
             if c.name != name
-            and c.type_category != "temporal"
+            and not _date_like(c)
             and _suitable(c)
             and _key_like(table, c.name, references, table_names)
         ]
