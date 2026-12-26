@@ -116,7 +116,7 @@ from typing import Any, Callable, Literal, Optional, Sequence, TypeVar, cast
 
 from pydantic import BaseModel, Field
 
-from .key_profiling import _DESCRIPTIVE, _id_like
+from .key_profiling import _DESCRIPTIVE, _PERIOD_WORDS, _id_like, _key_form
 from .log import get_logger
 from .quoting import quote_ansi, quote_backtick, quote_bracket
 from .redact import connection_error, redact, secrets_in
@@ -446,6 +446,18 @@ _SHARED_KEY_MAX_TARGETS = 20
 _COPY_OR_PARTITION_SUFFIX = re.compile(r"(?:_[a-z]*\d+)+$", re.I)
 
 
+def _period_key(col: Column) -> bool:
+    """A date or time by type, or a name ending in a period word (``Year``, ``OrderYear``).
+
+    The last word only: ``ModYearReg`` is a code that contains a year, and the province
+    tables keyed by it are slices of one combined table (#122).
+    """
+    if col.type_category == "temporal":
+        return True
+    words = _key_form(col.name).split("_")
+    return bool(words) and words[-1] in _PERIOD_WORDS
+
+
 def _lone_key_may_point_elsewhere(
     schema: Schema, table_name: str, column: str, opts: "InferenceOptions"
 ) -> bool:
@@ -453,9 +465,15 @@ def _lone_key_may_point_elsewhere(
 
     Not when its name is generic (``id``), and not when it is named after its own table,
     or after the original of a numbered copy or partition (``OrderLineID`` in
-    ``order_line_2``): that is the table's own identifier, the referenced side.
+    ``order_line_2``): that is the table's own identifier, the referenced side. And not
+    when it is a date or a period (``Year``, ``OrderDate``): tables keyed by one are
+    summaries side by side, revenue per year beside orders per year, not references.
     """
     if column.lower() in opts.generic_pk_names:
+        return False
+    table = schema.tables.get(table_name)
+    col = _find_col(table, column) if table is not None else None
+    if col is not None and _period_key(col):
         return False
     named = _tables_named_in(schema, column, table_name)
     base = _COPY_OR_PARTITION_SUFFIX.sub("", table_name)
@@ -488,7 +506,7 @@ def _resolve_shared_keys(
     sampled: it is kept only if at least :data:`_SHARED_KEY_MIN_OVERLAP` of its values
     are found in the other table, and only if the opposite direction holds less. When
     both sides hold the same values, both directions stay, and the evidence says the
-    data cannot tell them apart. A candidate whose values were not sampled is left as
+    data cannot tell them apart -- unless a third table holds them too, when none stay. A candidate whose values were not sampled is left as
     the name rules made it.
     """
     measured = {
@@ -496,6 +514,21 @@ def _resolve_shared_keys(
         for c in candidates
         if _fk_id(c) in overlaps
     }
+    # Pairs whose two sides hold the same key values. Between two tables, both directions
+    # stay and say so. When three or more tables hold the same values, every one would
+    # point at every other -- n * (n - 1) links that say nothing about direction -- so
+    # none of them is kept.
+    mutual: dict[tuple[str, frozenset[str]], set[str]] = {}
+    for c in candidates:
+        avg = overlaps.get(_fk_id(c))
+        if avg is None or avg < _SHARED_KEY_MIN_OVERLAP or not _references_own_key(schema, c):
+            continue
+        cols = frozenset(x.lower() for x in c.foreign_columns)
+        reverse = measured.get((cols, c.foreign_table, c.table))
+        if reverse is not None and reverse >= _SHARED_KEY_MIN_OVERLAP:
+            mutual.setdefault((c.table, frozenset(x.lower() for x in c.columns)), set()).add(
+                c.foreign_table
+            )
     out: list[InferredForeignKey] = []
     for c in candidates:
         avg = overlaps.get(_fk_id(c))
@@ -509,6 +542,9 @@ def _resolve_shared_keys(
         if reverse is not None and reverse > avg:
             continue
         if reverse is not None and reverse >= _SHARED_KEY_MIN_OVERLAP:
+            partners = mutual.get((c.table, frozenset(x.lower() for x in c.columns)), set())
+            if len(partners) > 1:
+                continue
             note = (
                 f"'{c.table}' and '{c.foreign_table}' hold the same key values: one to one, "
                 "and the data cannot say which way it points"

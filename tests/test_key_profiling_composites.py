@@ -52,6 +52,7 @@ _TYPES = {
     "PayDate": "DATE",
     "StartDate": "DATE",
     "AB UnitSold": "INTEGER",
+    "Date": "DATE",
 }
 
 
@@ -228,3 +229,40 @@ def test_a_partition_owns_its_parents_key():
     best = _profile(rows)[0].best("payment_p2022_01")
     assert best is not None and best.columns == ("payment_id",)
     assert "named after its table (payment_p2022_01 -> payment_id)" in best.reasons
+
+
+def test_a_unique_first_column_without_a_key_name_is_not_displaced_by_a_pair():
+    # `sku` leads the table and is unique; `(category_id, supplier_id)` happens to be
+    # unique in these twelve rows too. The search must not run past `sku` to the pair.
+    rows = {
+        "products": [
+            {"sku": f"SKU-{i:03}", "category_id": i % 4, "supplier_id": i // 4, "name": f"p{i}"}
+            for i in range(12)
+        ],
+        "categories": [{"category_id": i} for i in range(4)],
+        "suppliers": [{"supplier_id": i} for i in range(3)],
+    }
+    profile, _ = _profile(rows, tables=["products"])
+    assert profile.best("products").columns == ("sku",)
+    assert all(len(k.columns) == 1 for k in profile.candidates["products"])
+
+
+def test_a_calendar_keeps_its_date_beside_month_and_week_numbers():
+    # `Month Number` and `Week Number` end like identifiers but are parts of the date.
+    # Paired with the unique `Date` they make a superkey of it, not a key.
+    import datetime as dt
+
+    days = [dt.date(2025, 1, 1) + dt.timedelta(d) for d in range(365)]
+    rows = {
+        "calendar": [
+            {
+                "Date": d.isoformat(),
+                "Year": str(d.year),
+                "Month Number": str(d.month),
+                "Week Number": str(d.isocalendar()[1]),
+            }
+            for d in days
+        ]
+    }
+    profile, _ = _profile(rows)
+    assert profile.best("calendar").columns == ("Date",)

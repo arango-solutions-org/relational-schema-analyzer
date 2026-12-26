@@ -156,3 +156,38 @@ def test_more_tables_keyed_alike_than_the_per_column_limit_are_all_compared():
     schema, sampler = _fixture({**slices, "zz_combined": (_COMBINED, ["region_code"])})
     links = _links(infer_foreign_keys(schema, sampler=sampler, options=InferenceOptions()))
     assert ("a1_slice", ("region_code",), "zz_combined") in links
+
+
+def test_three_tables_holding_the_same_key_values_get_no_link():
+    # Three extensions of one customer set, with no customers table: each would point at
+    # each of the others, six links that say nothing about direction.
+    tables = {
+        name: ([{"customer_id": i, f"{name}_x": i} for i in range(1, 21)], ["customer_id"])
+        for name in ("customer_profile", "customer_prefs", "customer_scores")
+    }
+    schema, sampler = _fixture(tables)
+    assert _links(infer_foreign_keys(schema, sampler=sampler)) == set()
+
+
+def test_summaries_keyed_by_a_period_do_not_point_at_each_other():
+    # Revenue per year beside orders per year: the same years, not a reference.
+    years = range(2015, 2025)
+    tables = {
+        name: ([{"Year": y, f"{name}_total": y * k} for y in years], ["Year"])
+        for k, name in enumerate(("revenue", "orders"), 1)
+    }
+    schema, sampler = _fixture(tables)
+    assert _links(infer_foreign_keys(schema, sampler=sampler)) == set()
+
+
+def test_a_code_that_contains_a_period_word_is_still_a_shared_key():
+    # `ModYearReg` runs model, year and region together; slices keyed by it point at the
+    # combined table as any shared key does.
+    combined = [{"ModYearReg": i, "units": i * 3} for i in range(1, 31)]
+    slice_ = [{"ModYearReg": i, "units": i} for i in range(1, 11)]
+    schema, sampler = _fixture(
+        {"append1": (combined, ["ModYearReg"]), "alberta": (slice_, ["ModYearReg"])}
+    )
+    assert ("alberta", ("ModYearReg",), "append1") in _links(
+        infer_foreign_keys(schema, sampler=sampler)
+    )
