@@ -213,6 +213,26 @@ class TestPrimaryKeyScoring:
         s = score_primary_keys(schema, profile, corpus="t")
         assert s.expected == 1, "only `customer` declares a key"
 
+    def test_a_key_proposed_for_a_table_declaring_none_is_unchecked_not_wrong(self):
+        """BIRD's `hero_power` declares no key; a key proposed for it can't be judged (#136)."""
+        schema = _schema_with_one_declared_fk()
+        schema.tables["orders"].primary_key = []
+        profile = self._Profile({"customer": ("customer_id",), "orders": ("order_id",)})
+        s = score_primary_keys(schema, profile, corpus="t")
+        assert s.proposed == 1 and s.precision == 1.0
+        assert not s.spurious
+        assert s.unchecked == {("orders", ("order_id",))}
+
+    def test_a_key_is_a_set_of_columns(self):
+        """BIRD's `yearmonth` declares (Date, CustomerID); (CustomerID, Date) is the same key."""
+        schema = _schema_with_one_declared_fk()
+        schema.tables["orders"].primary_key = ["order_id", "customer_id"]
+        profile = self._Profile(
+            {"customer": ("customer_id",), "orders": ("customer_id", "order_id")}
+        )
+        s = score_primary_keys(schema, profile, corpus="t")
+        assert s.correct == 2 and not s.missed and not s.spurious
+
 
 class TestDecliningIsNotFailing:
     """"Could not check" must not score as "got it wrong" (#27).
@@ -333,7 +353,7 @@ class TestTheRunnerReportsWhatMoved:
 
         moved = compare(self._run(), {**self._run(), "names": {"chinook": {
             **self._run()["names"]["chinook"], "unchecked": ["v(x) -> b(y)"]}}})
-        assert moved == ["[names] chinook: new proposal from a view: v(x) -> b(y)"]
+        assert moved == ["[names] chinook: new unchecked proposal: v(x) -> b(y)"]
 
 
 def _schema_with_an_undeclared_key_and_a_view() -> PhysicalSchema:
