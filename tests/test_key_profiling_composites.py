@@ -266,3 +266,21 @@ def test_a_calendar_keeps_its_date_beside_month_and_week_numbers():
     }
     profile, _ = _profile(rows)
     assert profile.best("calendar").columns == ("Date",)
+
+
+def test_a_numbered_copy_of_an_identifier_is_an_identifier():
+    # BIRD's toxicology `connected` lists each bond from both ends, keyed by
+    # (atom_id, atom_id2). `atom_id2` ends in a number, not `_id`, so it was never
+    # tried, and the search settled on (atom_id, bond_id), unique here too (#135).
+    bonds = [(f"A{i}", f"A{i + 1}", f"B{i}") for i in range(8)]
+    rows = {
+        "connected": [
+            {"atom_id": a, "atom_id2": b, "bond_id": bond}
+            for x, y, bond in bonds
+            for a, b in ((x, y), (y, x))
+        ],
+        "atom": [{"atom_id": f"A{i}"} for i in range(9)],
+        "bond": [{"bond_id": f"B{i}"} for i in range(8)],
+    }
+    profile, _ = _profile(rows, tables=["connected"])
+    assert profile.best("connected").columns == ("atom_id", "atom_id2")

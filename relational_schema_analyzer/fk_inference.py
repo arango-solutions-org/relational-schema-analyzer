@@ -117,7 +117,7 @@ from typing import Any, Callable, Literal, Optional, Sequence, TypeVar, cast
 
 from pydantic import BaseModel, Field
 
-from .key_profiling import _DESCRIPTIVE, _PERIOD_WORDS, _id_like, _key_form
+from .key_profiling import _DESCRIPTIVE, _ORDINAL, _PERIOD_WORDS, _id_like, _key_form
 from .log import get_logger
 from .quoting import quote_ansi, quote_backtick, quote_bracket
 from .redact import connection_error, redact, secrets_in
@@ -839,9 +839,6 @@ def _candidates_for_column(
     return candidates[: max_targets or opts.max_candidates_per_column]
 
 
-#: A trailing ordinal: ``home_player_1``, ``atom_id2``. Several columns playing the same
-#: role in one row, numbered.
-_ORDINAL = re.compile(r"_?\d+$")
 #: Base confidence of a key found after removing role words (#80): the pattern 1 base
 #: (0.75) less the 0.15 a name that needed reading between the lines costs. With
 #: identical types it lands at 0.7, under every exact name match.
