@@ -180,7 +180,7 @@ def measure(
                     undeclared=known,
                 )
             )
-            if kind == "postgresql":
+            if callable(getattr(sampler, "combo_stats", None)):  # can profile keys (#18)
                 profile = profile_primary_keys(without_any_keys(schema), sampler)
                 scores["keys"].append(score_primary_keys(schema, profile, corpus=name))
         finally:
