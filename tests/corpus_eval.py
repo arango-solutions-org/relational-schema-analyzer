@@ -96,10 +96,11 @@ class Score:
     #: Measured: Pagila loaded without its data reported recall 0.000 across 22
     #: tables the profiler had correctly reported as "empty table".
     declined: dict[str, str] = field(default_factory=dict)
-    #: Proposals there is no answer for, kept out of ``proposed`` and ``spurious``:
-    #: their source is a view, and a view cannot declare a key. ``actor_info.actor_id
-    #: -> actor`` is a real link in meaning; scoring it wrong would push inference to
-    #: stop seeing views, which an ontology over the database needs.
+    #: Proposals there is no answer for, kept out of ``proposed`` and ``spurious``.
+    #: A foreign key from a view: a view cannot declare a key, yet
+    #: ``actor_info.actor_id -> actor`` is a real link in meaning, and scoring it wrong
+    #: would push inference to stop seeing views, which an ontology over the database
+    #: needs. A primary key for a table that declares none (#136).
     unchecked: set[Item] = field(default_factory=set)
     #: Each proposal's confidence, so a run can show whether the score separates right
     #: from wrong (#27 step 3), not only how many of each there were.
@@ -197,21 +198,26 @@ def score_primary_keys(schema: PhysicalSchema, profile: Any, *, corpus: str) -> 
 
     ``profile`` is a :class:`~relational_schema_analyzer.key_profiling.KeyProfile` built
     over a key-stripped copy. Only tables that actually declared a primary key count:
-    a table without one has no answer to be right or wrong about.
+    a table without one has no answer to be right or wrong about, so a key proposed for
+    it goes to ``unchecked``, not ``spurious`` (#136).
+
+    A key is a set of columns, so the columns are compared sorted: ``(CustomerID, Date)``
+    is BIRD's declared ``(Date, CustomerID)``, not a wrong key.
     """
-    truth = {
-        (name.lower(), tuple(c.lower() for c in t.primary_key))
-        for name, t in schema.tables.items()
-        if t.primary_key
-    }
-    proposed = set()
+
+    def key(table: str, columns: Iterable[str]) -> tuple[str, tuple[str, ...]]:
+        return table.lower(), tuple(sorted(c.lower() for c in columns))
+
+    truth = {key(name, t.primary_key) for name, t in schema.tables.items() if t.primary_key}
+    declared = {table for table, _ in truth}
+    proposed, unchecked = set(), set()
     for tname in profile.candidates:
         best = profile.best(tname)
         if best is not None:
-            proposed.add((tname.lower(), tuple(c.lower() for c in best.columns)))
+            k = key(tname, best.columns)
+            (proposed if k[0] in declared else unchecked).add(k)
     correct = truth & proposed
     # A table the profiler declined to judge is not a table it got wrong.
-    declared = {name.lower() for name, t in schema.tables.items() if t.primary_key}
     declined = {
         tname.lower(): reason
         for tname, reason in getattr(profile, "not_evaluated", {}).items()
@@ -225,6 +231,7 @@ def score_primary_keys(schema: PhysicalSchema, profile: Any, *, corpus: str) -> 
         missed={t for t in truth if t not in correct and t[0] not in declined},
         spurious={p for p in proposed if p not in correct},
         declined=declined,
+        unchecked=unchecked,
     )
 
 

@@ -234,7 +234,7 @@ def compare(before: dict[str, dict[str, Any]], now: dict[str, dict[str, Any]]) -
                 ("missed", "now missed", "now found"),
                 ("spurious", "new wrong proposal", "wrong proposal gone"),
                 ("declined", "now declined", "no longer declined"),
-                ("unchecked", "new proposal from a view", "proposal from a view gone"),
+                ("unchecked", "new unchecked proposal", "unchecked proposal gone"),
             ):
                 bs, ns = set(b.get(field, [])), set(n.get(field, []))
                 moved += [f"[{m}] {corpus}: {gained}: {x}" for x in sorted(ns - bs)]
