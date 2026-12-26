@@ -41,6 +41,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from typing import NamedTuple, Optional, TypeVar
 
+from .naming import resolve_name
 from .types import CheckConstraint
 
 __all__ = [
@@ -540,18 +541,6 @@ def parse_mysql_enum_type(column_type: str) -> Optional[list[str]]:
     return _dedupe(values)
 
 
-def _resolve_column(name: str, table_columns: Sequence[str]) -> Optional[str]:
-    """The table's own spelling of ``name``: exact match first, else a unique case-fold match.
-
-    MySQL and (by default) SQL Server compare identifiers case-insensitively; Postgres can
-    hold two columns differing only in case, in which case only an exact match is trusted.
-    """
-    if name in table_columns:
-        return name
-    folded = [c for c in table_columns if c.casefold() == name.casefold()]
-    return folded[0] if len(folded) == 1 else None
-
-
 def enrich_check_constraint(
     check: CheckConstraint,
     table_columns: Sequence[str],
@@ -576,7 +565,7 @@ def enrich_check_constraint(
     )
     if parsed is None:
         return check
-    resolved = _resolve_column(parsed.column, table_columns)
+    resolved = resolve_name(parsed.column, table_columns)
     if resolved is None:
         return check
     if check.columns:

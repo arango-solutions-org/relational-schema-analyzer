@@ -314,3 +314,64 @@ class TestLoad:
         path.write_text("[]", encoding="utf-8")
         with pytest.raises(OverlayError, match="object at the top level"):
             load_key_overlay(str(path))
+
+
+class TestNamesDifferingOnlyByCase:
+    """Two names that differ only by case are referenced by their exact case (#138).
+
+    Postgres can hold ``Id`` and ``ID`` side by side. The fold is ambiguous, so a
+    case-insensitive reference must fail, but the exact name the warning asks for must
+    work. It used to fail too, listing no known columns at all.
+    """
+
+    @staticmethod
+    def _twins() -> PhysicalSchema:
+        def table(name: str) -> Table:
+            return Table(
+                name=name,
+                columns=[
+                    Column(name="Id", data_type="int64"),
+                    Column(name="ID", data_type="int64"),
+                    Column(name="ref", data_type="int64"),
+                ],
+            )
+
+        return PhysicalSchema(tables={"Item": table("Item"), "ITEM": table("ITEM")})
+
+    def test_exact_case_column_and_table_resolve(self):
+        out = apply_key_overlay(self._twins(), {"tables": {"ITEM": {"primaryKey": ["Id"]}}})
+        assert out.tables["ITEM"].primary_key == ["Id"]
+        assert out.tables["Item"].primary_key == []
+
+    def test_exact_case_names_resolve_in_a_reference(self):
+        overlay = {
+            "tables": {
+                "Item": {
+                    "foreignKeys": [
+                        {"columns": ["ref"], "references": {"table": "ITEM", "columns": ["ID"]}}
+                    ]
+                }
+            }
+        }
+        (fk,) = apply_key_overlay(self._twins(), overlay).tables["Item"].foreign_keys
+        assert (fk.foreign_table, fk.foreign_columns) == ("ITEM", ["ID"])
+
+    def test_a_case_insensitive_column_reference_is_refused_and_says_why(self):
+        with pytest.raises(OverlayError, match=r"'ID', 'Id', which differ only by case"):
+            apply_key_overlay(self._twins(), {"tables": {"Item": {"primaryKey": ["id"]}}})
+
+    def test_a_case_insensitive_table_reference_is_refused_and_says_why(self):
+        with pytest.raises(OverlayError, match=r"unknown table 'item'.*differ only by case"):
+            apply_key_overlay(self._twins(), {"tables": {"item": {"primaryKey": ["Id"]}}})
+
+    def test_an_unknown_column_lists_every_known_column(self):
+        with pytest.raises(OverlayError, match=r"Known columns: ID, Id, ref"):
+            apply_key_overlay(self._twins(), {"tables": {"Item": {"primaryKey": ["nope"]}}})
+
+    def test_the_ambiguity_is_still_logged(self):
+        from structlog.testing import capture_logs
+
+        with capture_logs() as logs:
+            apply_key_overlay(self._twins(), {"tables": {"Item": {"primaryKey": ["Id"]}}})
+        warned = {(e["kind"], tuple(e["names"])) for e in logs if e["event"] == "overlay_ambiguous_names"}
+        assert warned == {("table", ("item",)), ("column", ("id",))}

@@ -65,9 +65,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable
 
 from .log import get_logger
+from .naming import NameIndex
 from .types import ForeignKey, PhysicalSchema, Table
 
 logger = get_logger(__name__)
@@ -156,13 +157,13 @@ def apply_key_overlay(schema: PhysicalSchema, overlay: dict[str, Any]) -> Physic
     """
     _validate_root(overlay)
     result = schema.model_copy(deep=True)
-    table_index = _build_name_index(result.tables, kind="table")
+    table_index = _name_index(result.tables, kind="table")
 
     for raw_name, spec in (overlay.get("tables") or {}).items():
         if not isinstance(spec, dict):
             raise OverlayError(f"Overlay entry for table '{raw_name}' must be an object")
         _reject_unknown_keys(spec, _TABLE_KEYS, f"table '{raw_name}'")
-        table = result.tables[_resolve(raw_name, table_index, kind="table")]
+        table = result.tables[_resolve_table(raw_name, table_index)]
         applied: dict[str, Any] = {}
 
         _apply_primary_key(table, spec.get("primaryKey"), applied)
@@ -260,7 +261,7 @@ def _apply_foreign_keys(
     table: Table,
     entries: Any,
     schema: PhysicalSchema,
-    table_index: dict[str, str],
+    table_index: NameIndex,
     applied: dict[str, Any],
 ) -> None:
     if entries is None:
@@ -286,7 +287,7 @@ def _apply_foreign_keys(
             )
         _reject_unknown_keys(ref, _REF_KEYS, f"table '{table.name}' foreignKeys references")
 
-        target_name = _resolve(ref.get("table"), table_index, kind="table")
+        target_name = _resolve_table(ref.get("table"), table_index)
         target = schema.tables[target_name]
         ref_cols = _resolve_columns(
             target, ref.get("columns"), what=f"reference to table '{target_name}'"
@@ -371,65 +372,68 @@ def _reject_unknown_keys(obj: dict[str, Any], allowed: frozenset[str], where: st
         )
 
 
-def _build_name_index(names: Iterable[str], *, kind: str) -> dict[str, str]:
-    """Map lower-cased name → canonical name, for case-insensitive resolution.
+def _name_index(names: Iterable[str], *, kind: str) -> NameIndex:
+    """Index ``names`` for case-insensitive lookup, warning about any that differ only by case.
 
     Dialects disagree about case (Snowflake upper-cases, Postgres lower-cases, BigQuery
     preserves), and an overlay is written by a human reading a codebook, not a catalog dump.
-    Matching case-insensitively removes a whole class of false failures — but only while the
-    fold is unambiguous, since silently picking one of two tables that differ by case would
-    be exactly the quiet wrongness this module exists to prevent.
+    So names are matched case-insensitively -- but only while the fold is unambiguous, since
+    silently picking one of two tables that differ by case would be exactly the quiet
+    wrongness this module exists to prevent. Such names can still be referenced with their
+    exact case (#138).
     """
-    index: dict[str, str] = {}
-    collisions: set[str] = set()
-    for name in names:
-        key = name.lower()
-        if key in index:
-            collisions.add(key)
-        index[key] = name
-    for key in collisions:
-        del index[key]
-    if collisions:
+    index = NameIndex(names)
+    if twins := index.ambiguous():
         logger.warning(
             "overlay_ambiguous_names",
             kind=kind,
-            names=sorted(collisions),
+            names=twins,
             detail="differ only by case; reference them with exact case",
         )
     return index
 
 
-def _resolve(name: Any, index: dict[str, str], *, kind: str) -> str:
-    if not isinstance(name, str) or not name:
-        raise OverlayError(f"Overlay {kind} name must be a non-empty string, got {name!r}")
-    if name in index.values():
-        return name
-    resolved = index.get(name.lower())
-    if resolved is None:
-        known = ", ".join(sorted(index.values())[:10]) or "(none)"
+def _resolve(name: str, index: NameIndex, *, kind: str, unknown: str) -> str:
+    """The source's spelling of ``name``, or an :class:`OverlayError` that says why not.
+
+    ``unknown`` is the error's opening, to which the reason is added.
+    """
+    resolved = index.resolve(name)
+    if resolved is not None:
+        return resolved
+    if twins := index.twins(name):
         raise OverlayError(
-            f"Overlay references unknown {kind} '{name}'. Known {kind}s: {known}"
-            f"{' …' if len(index) > 10 else ''}"
+            f"{unknown}: it matches {', '.join(repr(t) for t in sorted(twins))}, which "
+            "differ only by case. Write the exact name."
         )
-    return resolved
+    known = ", ".join(sorted(index.names)[:10]) or "(none)"
+    raise OverlayError(
+        f"{unknown}. Known {kind}s: {known}{' …' if len(index.names) > 10 else ''}"
+    )
+
+
+def _resolve_table(name: Any, index: NameIndex) -> str:
+    if not isinstance(name, str) or not name:
+        raise OverlayError(f"Overlay table name must be a non-empty string, got {name!r}")
+    return _resolve(name, index, kind="table", unknown=f"Overlay references unknown table '{name}'")
 
 
 def _resolve_columns(table: Table, columns: Any, *, what: str) -> list[str]:
     if not isinstance(columns, list) or not columns:
         raise OverlayError(f"{what} must be a non-empty list of column names")
-    index = _build_name_index((c.name for c in table.columns), kind="column")
+    index = _name_index((c.name for c in table.columns), kind="column")
     resolved: list[str] = []
     for name in columns:
         if not isinstance(name, str) or not name:
             raise OverlayError(f"{what} contains a non-string column name: {name!r}")
-        match: Optional[str] = name if name in index.values() else index.get(name.lower())
-        if match is None:
-            known = ", ".join(sorted(index.values())[:10]) or "(none)"
-            raise OverlayError(
-                f"{what} references unknown column '{name}' on table '{table.name}'. "
-                f"Known columns: {known}{' …' if len(index) > 10 else ''}"
+        resolved.append(
+            _resolve(
+                name,
+                index,
+                kind="column",
+                unknown=f"{what} references unknown column '{name}' on table '{table.name}'",
             )
-        resolved.append(match)
+        )
     return resolved
 
 

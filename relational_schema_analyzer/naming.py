@@ -15,13 +15,51 @@ import re
 from dataclasses import dataclass
 from functools import lru_cache
 from importlib import resources
-from typing import Literal
+from typing import Iterable, Literal
 
 NameCase = Literal["preserve", "snake", "camel", "pascal"]
 
 # Split an identifier into words. Handles snake_case, kebab-case, dotted, spaced,
 # camelCase, PascalCase and acronym runs (e.g. "HTTPServer" -> ["HTTP", "Server"]).
 _WORD_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z0-9]+|[A-Z]+|[0-9]+")
+
+
+class NameIndex:
+    """Names as a source spells them, looked up whatever case a person writes them in.
+
+    Dialects disagree about case (Snowflake upper-cases, Postgres lower-cases, MySQL and
+    SQL Server compare case-insensitively), so a name written by a person is matched
+    whatever its case. But Postgres can hold two names differing only by case, and then
+    only an exact match is trusted: picking one of the two would be a guess.
+    """
+
+    def __init__(self, names: Iterable[str]) -> None:
+        self.names = list(names)
+        self._exact = set(self.names)
+        self._folded: dict[str, list[str]] = {}
+        for n in self.names:
+            self._folded.setdefault(n.casefold(), []).append(n)
+
+    def resolve(self, name: str) -> str | None:
+        """An exact match, else a unique case-fold match; ``None`` if none or ambiguous."""
+        if name in self._exact:
+            return name
+        folded = self._folded.get(name.casefold(), [])
+        return folded[0] if len(folded) == 1 else None
+
+    def twins(self, name: str) -> list[str]:
+        """The names ``name`` matches when case is ignored, if more than one does."""
+        folded = self._folded.get(name.casefold(), [])
+        return folded if len(folded) > 1 else []
+
+    def ambiguous(self) -> list[str]:
+        """Every case-folded name that two or more names share."""
+        return sorted(k for k, v in self._folded.items() if len(v) > 1)
+
+
+def resolve_name(name: str, names: Iterable[str]) -> str | None:
+    """:meth:`NameIndex.resolve` for a one-off lookup."""
+    return NameIndex(names).resolve(name)
 
 
 def split_identifier(name: str) -> list[str]:
