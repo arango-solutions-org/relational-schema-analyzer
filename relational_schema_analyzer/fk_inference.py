@@ -3039,6 +3039,17 @@ class SqliteValueSampler(DuckDbValueSampler):
 CSV_DEFAULT_NULL_VALUES: tuple[str, ...] = ("\\N",)
 
 
+def _is_timeout(err: BaseException) -> bool:
+    """A read abandoned by :meth:`CsvValueSampler._within_timeout`.
+
+    ``concurrent.futures.TimeoutError`` is the built-in ``TimeoutError`` from Python
+    3.11 on, but its own class on 3.10.
+    """
+    from concurrent.futures import TimeoutError as FuturesTimeout
+
+    return isinstance(err, (TimeoutError, FuturesTimeout))
+
+
 class CsvValueSampler(_Governed):
     """Sampler that computes FK value-overlap ratios across CSV files.
 
@@ -3076,9 +3087,19 @@ class CsvValueSampler(_Governed):
     answers ``None`` at once (Polars cannot be interrupted, so the read itself finishes
     in the background); ``query_tag`` is on the log events. A missing directory shows
     as ``stats["connect_failed"]``.
+
+    A file whose read timed out is not read again (#137): each new read of it would
+    also time out and leave one more full read running in the background, so a large
+    file under a timeout and no ``max_queries`` piled them up. Its later reads answer
+    ``None`` at once, without spending the budget. A timed-out read of the first
+    ``limit`` rows stops every read of the file; a timed-out read of the whole file
+    stops only whole-file reads, since the first ``limit`` rows may still come back.
     """
 
     _log_name = "csv_sampler"
+    #: ``(file, bounded)`` for each read that timed out (#137). A class-level default,
+    #: like the governor's, for a sampler built without this constructor.
+    _timed_out: frozenset[tuple[str, bool]] = frozenset()
 
     def __init__(
         self,
@@ -3187,6 +3208,10 @@ class CsvValueSampler(_Governed):
         path = self._resolve(table)
         if path is None:
             return None
+        if (str(path), True) in self._timed_out or (
+            not bounded and (str(path), False) in self._timed_out
+        ):
+            return None
         if self._budget_spent():
             return None
         self.queries_run += 1
@@ -3212,6 +3237,21 @@ class CsvValueSampler(_Governed):
         try:
             frame = self._within_timeout(read)
         except Exception as err:  # noqa: BLE001
+            if _is_timeout(err):
+                self._timed_out = frozenset({*self._timed_out, (str(path), bounded)})
+                logger.warning(
+                    "csv_sampler_read_timed_out",
+                    table=table,
+                    rows="first limit" if bounded else "all",
+                    statement_timeout_s=self.statement_timeout_s,
+                    query_tag=self.query_tag,
+                    hint=(
+                        "later reads of this file return None"
+                        if bounded
+                        else "later whole-file reads of this file return None"
+                    ),
+                )
+                return None
             logger.warning(
                 "csv_sampler_read_failed",
                 table=table,

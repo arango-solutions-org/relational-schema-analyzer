@@ -244,7 +244,9 @@ def test_a_query_past_the_timeout_is_interrupted_and_the_sampler_carries_on(make
         assert s.column_stats("people", ["id"], sample=False) is None
         assert time.monotonic() - started < 2
         monkeypatch.setattr(pl, "read_csv", real)
-        assert s.column_stats("people", ["id"], sample=False) == {"id": (20, 20, 20)}
+        # Other files still read in full; this one is not read in full again (#137).
+        assert s.column_stats("big", ["k"], sample=False) == {"k": (250, 250, 250)}
+        assert s.column_stats("people", ["id"], sample=False) is None
         return
     slow = (
         "SELECT COUNT(DISTINCT i % 1000003) FROM range(5000000000) t(i)"
@@ -254,6 +256,67 @@ def test_a_query_past_the_timeout_is_interrupted_and_the_sampler_carries_on(make
     )
     assert s._row(slow, ()) is None
     assert s.column_stats("people", ["id"], sample=False) == {"id": (20, 20, 20)}
+
+
+def _slow_reads(monkeypatch, seconds: float) -> list[bool]:
+    """Make every CSV read take ``seconds``; returns one entry per read, True if bounded."""
+    import time
+
+    import polars as pl
+
+    real, reads = pl.read_csv, []
+
+    def slow(*a, **k):
+        if k.get("n_rows") != 0:  # `header_renames` reads the header alone first
+            reads.append(k.get("n_rows") is not None)
+            time.sleep(seconds)
+        return real(*a, **k)
+
+    monkeypatch.setattr(pl, "read_csv", slow)
+    return reads
+
+
+def test_a_csv_file_that_timed_out_is_not_read_again(tmp_path, monkeypatch):
+    # Polars cannot be interrupted, so each timed-out read keeps running in the
+    # background. Without a budget, every probe of a large file started another (#137).
+    s = fk.CsvValueSampler(_csv_dir(tmp_path), statement_timeout_s=1)
+    reads = _slow_reads(monkeypatch, 1.5)
+    assert s.column_stats("people", ["id"], sample=True) is None
+    for cols in (["id"], ["email"], ["id", "team"]):
+        assert s.column_stats("people", cols, sample=True) is None
+        assert s.column_stats("people", cols, sample=False) is None
+    assert s.combo_stats("people", ["id", "team"], sample=False) is None
+    assert s.distinct_ratio("people", "id") is None
+    assert len(reads) == 1, "one abandoned read, whatever the number of probes"
+    assert s.stats["queries_run"] == 1, "probes that read nothing spend no budget"
+
+
+def test_a_whole_file_timeout_still_lets_the_first_rows_be_read(tmp_path, monkeypatch):
+    s = fk.CsvValueSampler(_csv_dir(tmp_path), statement_timeout_s=1)
+    reads = _slow_reads(monkeypatch, 1.5)
+    assert s.column_stats("people", ["id"], sample=False) is None
+    monkeypatch.undo()
+    assert s.column_stats("people", ["id"], sample=True) == {"id": (20, 20, 20)}
+    assert s.column_stats("people", ["id"], sample=False) is None
+    assert reads == [False]
+
+
+def test_a_timeout_is_logged_once_per_file(tmp_path, monkeypatch):
+    events: list[str] = []
+
+    class _Recorder:
+        def warning(self, event, **kw):
+            events.append(event)
+
+        def __getattr__(self, _name):
+            return lambda *a, **k: None
+
+    monkeypatch.setattr(fk, "logger", _Recorder())
+    s = fk.CsvValueSampler(_csv_dir(tmp_path), statement_timeout_s=1)
+    _slow_reads(monkeypatch, 1.5)
+    for _ in range(3):
+        s.column_stats("people", ["id"], sample=True)
+    assert events == ["csv_sampler_read_timed_out"]
 
 
 def test_a_timer_that_outlives_its_query_interrupts_nothing(make):
