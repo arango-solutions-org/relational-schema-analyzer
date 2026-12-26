@@ -176,6 +176,18 @@ def test_profiling_never_mutates_the_schema(env):
         ("GRID", False),
         ("VALID", False),
         ("ID", False),
+        # #117: spaces, hyphens and camelCase suffixes other than Id.
+        ("Product Code", True),
+        ("Item-Code", True),
+        ("ScheduleCode", True),
+        ("TypeCode", True),
+        ("Order No", True),
+        ("EmployeeNo", True),
+        ("Subject ID", True),
+        ("Proffessor  ID", True),
+        ("Barcode", False),
+        ("postcode", False),
+        ("Qty in Stock", False),
     ],
 )
 def test_identifier_like_names(name, expected):
