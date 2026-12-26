@@ -128,9 +128,7 @@ def make(request, tmp_path):
 
 def test_column_stats_counts_rows_values_and_distinct_values(make):
     s = make(limit=100)
-    # The CSV connector, like Polars, keeps a header's doubled quotes; the probe is asked
-    # for names as the connector reports them.
-    odd = 'odd ""name""' if make.engine == "csv" else 'odd "name"'
+    odd = 'odd "name"'  # in the CSV file the header writes it with a doubled quote (#132)
     got = s.column_stats("people", ["id", "email", "team", "n", odd], sample=False)
     assert got == {
         "id": (20, 20, 20),
