@@ -64,8 +64,9 @@ asserted is most of the value of keeping this in version control.
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable
 
 from .log import get_logger
 from .types import ForeignKey, PhysicalSchema, Table
@@ -260,7 +261,7 @@ def _apply_foreign_keys(
     table: Table,
     entries: Any,
     schema: PhysicalSchema,
-    table_index: dict[str, str],
+    table_index: _NameIndex,
     applied: dict[str, Any],
 ) -> None:
     if entries is None:
@@ -371,8 +372,23 @@ def _reject_unknown_keys(obj: dict[str, Any], allowed: frozenset[str], where: st
         )
 
 
-def _build_name_index(names: Iterable[str], *, kind: str) -> dict[str, str]:
-    """Map lower-cased name → canonical name, for case-insensitive resolution.
+@dataclass(frozen=True)
+class _NameIndex:
+    exact: set[str]
+    folded: dict[str, str]
+
+    def match(self, name: str) -> str | None:
+        if name in self.exact:
+            return name
+        return self.folded.get(name.lower())
+
+    def known_names(self) -> str:
+        known = ", ".join(sorted(self.exact)[:10]) or "(none)"
+        return known + (" …" if len(self.exact) > 10 else "")
+
+
+def _build_name_index(names: Iterable[str], *, kind: str) -> _NameIndex:
+    """Keep exact names and index only unambiguous lower-cased names.
 
     Dialects disagree about case (Snowflake upper-cases, Postgres lower-cases, BigQuery
     preserves), and an overlay is written by a human reading a codebook, not a catalog dump.
@@ -380,15 +396,17 @@ def _build_name_index(names: Iterable[str], *, kind: str) -> dict[str, str]:
     fold is unambiguous, since silently picking one of two tables that differ by case would
     be exactly the quiet wrongness this module exists to prevent.
     """
-    index: dict[str, str] = {}
+    exact: set[str] = set()
+    folded: dict[str, str] = {}
     collisions: set[str] = set()
     for name in names:
+        exact.add(name)
         key = name.lower()
-        if key in index:
+        if key in folded and folded[key] != name:
             collisions.add(key)
-        index[key] = name
+        folded[key] = name
     for key in collisions:
-        del index[key]
+        del folded[key]
     if collisions:
         logger.warning(
             "overlay_ambiguous_names",
@@ -396,20 +414,16 @@ def _build_name_index(names: Iterable[str], *, kind: str) -> dict[str, str]:
             names=sorted(collisions),
             detail="differ only by case; reference them with exact case",
         )
-    return index
+    return _NameIndex(exact, folded)
 
 
-def _resolve(name: Any, index: dict[str, str], *, kind: str) -> str:
+def _resolve(name: Any, index: _NameIndex, *, kind: str) -> str:
     if not isinstance(name, str) or not name:
         raise OverlayError(f"Overlay {kind} name must be a non-empty string, got {name!r}")
-    if name in index.values():
-        return name
-    resolved = index.get(name.lower())
+    resolved = index.match(name)
     if resolved is None:
-        known = ", ".join(sorted(index.values())[:10]) or "(none)"
         raise OverlayError(
-            f"Overlay references unknown {kind} '{name}'. Known {kind}s: {known}"
-            f"{' …' if len(index) > 10 else ''}"
+            f"Overlay references unknown {kind} '{name}'. Known {kind}s: {index.known_names()}"
         )
     return resolved
 
@@ -422,12 +436,11 @@ def _resolve_columns(table: Table, columns: Any, *, what: str) -> list[str]:
     for name in columns:
         if not isinstance(name, str) or not name:
             raise OverlayError(f"{what} contains a non-string column name: {name!r}")
-        match: Optional[str] = name if name in index.values() else index.get(name.lower())
+        match = index.match(name)
         if match is None:
-            known = ", ".join(sorted(index.values())[:10]) or "(none)"
             raise OverlayError(
                 f"{what} references unknown column '{name}' on table '{table.name}'. "
-                f"Known columns: {known}{' …' if len(index) > 10 else ''}"
+                f"Known columns: {index.known_names()}"
             )
         resolved.append(match)
     return resolved
