@@ -117,6 +117,9 @@ _UNSUITABLE_CATEGORIES = {"boolean", "json", "array", "binary"}
 _FLOAT_TYPE = re.compile(r"^(float|double|real|binary_double|binary_float)", re.I)
 # ACCOUNT_ID / account_key / ORDER_NO, or camelCase accountId -- but not PAID or GRID.
 _CAMEL_ID = re.compile(r"[a-z0-9]Id$")
+#: A trailing ordinal: ``home_player_1``, ``atom_id2``. Several columns playing the same
+#: role in one row, numbered.
+_ORDINAL = re.compile(r"_?\d+$")
 
 
 def _key_form(name: str) -> str:
@@ -136,6 +139,8 @@ def _name_forms(name: str) -> set[str]:
 
 
 def _id_like(name: str) -> bool:
+    """An identifier's name, numbered copies included: ``atom_id2`` like ``atom_id`` (#135)."""
+    name = _ORDINAL.sub("", name) or name
     if _CAMEL_ID.search(name):
         return True
     return any(
