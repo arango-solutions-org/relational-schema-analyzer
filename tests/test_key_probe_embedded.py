@@ -1,16 +1,17 @@
-"""Keys discovered from the data on DuckDB and SQLite (#18).
+"""Keys discovered from the data on DuckDB, SQLite and CSV (#18).
 
 ``profile_primary_keys`` / ``draft_key_overlay`` reach an engine through ``KeyProbe``:
 ``column_stats`` and ``combo_stats``. Only Postgres and Snowflake implemented them, so
-the feature built for sources that declare no keys could not run on DuckDB, the engine
-this project uses for files, which never declare any. ``SqliteValueSampler`` shares
-DuckDB's SQL, so it gains them too. Both engines are embedded, so everything here runs
-real SQL against a real file: counts, NULLs, duplicates, the sample bound, awkward
-names, end-to-end profiling, and the governor (budget, timeout, tag, one connection try).
+the feature built for sources that declare no keys could not run on files, which never
+declare any. These three engines are embedded, so everything here runs against real
+files: counts, NULLs, duplicates, case and padding, the sample bound, awkward names,
+end-to-end profiling, and the governor (budget, timeout, tag, one connection try).
+The server engines run the same checks in ``tests/integration/test_key_probe_live.py``.
 """
 
 from __future__ import annotations
 
+import csv
 import sqlite3
 from typing import Any, Callable
 
@@ -29,6 +30,7 @@ _DDL = [
     "CREATE TABLE visits (person INTEGER, day INTEGER, room VARCHAR)",
     "CREATE TABLE empty_t (a INTEGER, b INTEGER)",
     "CREATE TABLE big (k INTEGER)",
+    "CREATE TABLE codes (code VARCHAR)",
 ]
 
 
@@ -42,7 +44,19 @@ def _rows() -> dict[str, list[tuple]]:
     visits = [(p, d, f"r{(p + d) % 4}") for p in range(1, 6) for d in range(1, 5)]
     visits.append((6, None, "r0"))
     big = [(i,) for i in range(1, 251)]
-    return {"people": people, "visits": visits, "empty_t": [], "big": big}
+    # Four values, by bytes: a case-insensitive or space-padding comparison sees fewer.
+    codes = [("abc",), ("ABC",), ("x",), ("x ",)]
+    return {"people": people, "visits": visits, "empty_t": [], "big": big, "codes": codes}
+
+
+#: Column names per table, for the CSV headers.
+_COLUMNS = {
+    "people": ["id", "email", "team", "n", 'odd "name"'],
+    "visits": ["person", "day", "room"],
+    "empty_t": ["a", "b"],
+    "big": ["k"],
+    "codes": ["code"],
+}
 
 
 def _duckdb_file(tmp_path) -> str:
@@ -72,9 +86,22 @@ def _sqlite_file(tmp_path) -> str:
     return path
 
 
+def _csv_dir(tmp_path) -> str:
+    """One file per table; a NULL is an empty field, which CSV reads as absent."""
+    folder = tmp_path / "keys_csv"
+    folder.mkdir()
+    for table, rows in _rows().items():
+        with open(folder / f"{table}.csv", "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(_COLUMNS[table])
+            w.writerows(["" if v is None else v for v in r] for r in rows)
+    return str(folder)
+
+
 ENGINES: dict[str, tuple[Callable[..., Any], Callable[[Any], str]]] = {
     "duckdb": (fk.DuckDbValueSampler, _duckdb_file),
     "sqlite": (fk.SqliteValueSampler, _sqlite_file),
+    "csv": (fk.CsvValueSampler, _csv_dir),
 }
 
 
@@ -101,13 +128,16 @@ def make(request, tmp_path):
 
 def test_column_stats_counts_rows_values_and_distinct_values(make):
     s = make(limit=100)
-    got = s.column_stats("people", ["id", "email", "team", "n", 'odd "name"'], sample=False)
+    # The CSV connector, like Polars, keeps a header's doubled quotes; the probe is asked
+    # for names as the connector reports them.
+    odd = 'odd ""name""' if make.engine == "csv" else 'odd "name"'
+    got = s.column_stats("people", ["id", "email", "team", "n", odd], sample=False)
     assert got == {
         "id": (20, 20, 20),
         "email": (20, 19, 19),
         "team": (20, 20, 3),
         "n": (20, 20, 20),
-        'odd "name"': (20, 20, 2),
+        odd: (20, 20, 2),
     }
 
 
@@ -116,6 +146,12 @@ def test_combo_stats_leaves_rows_with_a_null_out_of_the_distinct_keys(make):
     assert s.combo_stats("visits", ["person", "day"], sample=False) == (21, 20, 20)
     assert s.combo_stats("visits", ["person"], sample=False) == (21, 21, 6)
     assert s.combo_stats("people", ["team", "n"], sample=False) == (20, 20, 20)
+
+
+def test_values_differing_in_case_or_padding_are_different_values(make):
+    s = make()
+    assert s.column_stats("codes", ["code"], sample=False) == {"code": (4, 4, 4)}
+    assert s.combo_stats("codes", ["code"], sample=True) == (4, 4, 4)
 
 
 def test_the_sample_reads_exactly_limit_rows(make):
@@ -181,21 +217,37 @@ def test_the_sampler_is_a_key_probe_for_profiling_and_the_draft(make):
 
 
 def test_the_budget_caps_every_query_and_says_so(make):
-    s = make(max_queries=2)
+    # An overlap probe counts too: one query, or two reads for CSV (both columns).
+    spent = 1 + (2 if make.engine == "csv" else 1)
+    s = make(max_queries=spent)
     assert s.column_stats("people", ["id"], sample=False) is not None
-    assert s("visits", "person", "people", "id") is not None  # an overlap probe counts too
+    assert s("visits", "person", "people", "id") is not None
     assert s.combo_stats("people", ["id"], sample=False) is None
     assert s.stats == {
-        "queries_run": 2,
-        "max_queries": 2,
+        "queries_run": spent,
+        "max_queries": spent,
         "cache_hits": 0,
         "budget_exhausted": True,
         "connect_failed": False,
     }
 
 
-def test_a_query_past_the_timeout_is_interrupted_and_the_sampler_carries_on(make):
+def test_a_query_past_the_timeout_is_interrupted_and_the_sampler_carries_on(make, monkeypatch):
     s = make(statement_timeout_s=1)
+    if make.engine == "csv":
+        # A read cannot be interrupted, so it is abandoned: the answer comes at once.
+        import time
+
+        import polars as pl
+
+        real = pl.read_csv
+        monkeypatch.setattr(pl, "read_csv", lambda *a, **k: (time.sleep(3), real(*a, **k))[1])
+        started = time.monotonic()
+        assert s.column_stats("people", ["id"], sample=False) is None
+        assert time.monotonic() - started < 2
+        monkeypatch.setattr(pl, "read_csv", real)
+        assert s.column_stats("people", ["id"], sample=False) == {"id": (20, 20, 20)}
+        return
     slow = (
         "SELECT COUNT(DISTINCT i % 1000003) FROM range(5000000000) t(i)"
         if make.engine == "duckdb"
@@ -227,13 +279,13 @@ def test_the_tag_is_on_every_warning(make, monkeypatch):
 
     monkeypatch.setattr(fk, "logger", _Recorder())
     s = make(max_queries=1, query_tag="suggest-keys run 7")
-    s.column_stats("no_such_table", ["id"], sample=False)
+    s.column_stats("people", ["no_such_column"], sample=False)
     s.column_stats("people", ["id"], sample=False)
     names = [e for e, _ in events]
-    assert names == [
-        f"{make.engine}_sampler_query_failed",
-        f"{make.engine}_sampler_budget_exhausted",
-    ]
+    failed = (
+        "csv_sampler_read_failed" if make.engine == "csv" else f"{make.engine}_sampler_query_failed"
+    )
+    assert names == [failed, f"{make.engine}_sampler_budget_exhausted"]
     assert all(kw["query_tag"] == "suggest-keys run 7" for _, kw in events)
 
 
