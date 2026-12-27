@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import csv
 import re
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Dict, Generator
 
@@ -77,16 +78,23 @@ def header_renames(
 
 
 class DumpReader:
-    def __init__(self, file_path: str, delimiter: str = ",", has_header: bool = True):
+    def __init__(
+        self, file_path: str, delimiter: str = ",", has_header: bool = True, *, null_values: Sequence[str] = ()
+    ):
         self.file_path = Path(file_path)
         self.delimiter = delimiter
         self.has_header = has_header
+        self.null_values = tuple(null_values)
 
     def _csv_path(self) -> str:
         return str(self.file_path)
 
     def _polars_csv_kwargs(self) -> dict[str, Any]:
-        return {"separator": self.delimiter, "has_header": self.has_header}
+        return {
+            "separator": self.delimiter,
+            "has_header": self.has_header,
+            "null_values": list(self.null_values) or None,
+        }
 
     def read_dataframe(self) -> pl.DataFrame:
         if not self.file_path.exists():

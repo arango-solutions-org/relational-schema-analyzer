@@ -41,6 +41,21 @@ from .session import SourceSession
 from ..types import Column, ForeignKey, Schema, Table
 
 
+# Used by the CSV connector and value sampler. This is the NULL marker in
+# PostgreSQL text COPY and Snowflake's default unload.
+CSV_DEFAULT_NULL_VALUES: tuple[str, ...] = ("\\N",)
+
+
+def csv_null_values(params: Mapping[str, Any]) -> tuple[str, ...]:
+    """Read the shared source option for CSV schema, data and sample reads."""
+    markers = params.get("null_values", CSV_DEFAULT_NULL_VALUES)
+    if isinstance(markers, str):
+        return (markers,)
+    if isinstance(markers, (tuple, list)) and all(isinstance(marker, str) for marker in markers):
+        return tuple(markers)
+    raise ValueError("CSV source param 'null_values' must be a string or a list of strings")
+
+
 def expand_env_vars(connection_string: str) -> str:
     """Expand ``$VAR`` / ``${VAR}`` references in a connection string.
 
@@ -458,6 +473,7 @@ def create_connector(
             schema_name=schema_name,
             delimiter=params.get("delimiter", ","),
             has_header=bool(params.get("has_header", True)),
+            null_values=csv_null_values(params),
         )
     raise ValueError(
         f"Unsupported source type '{source_type}'. "

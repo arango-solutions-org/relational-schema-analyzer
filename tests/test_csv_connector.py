@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from relational_schema_analyzer import create_connector
 from relational_schema_analyzer.connectors.csv_source import CsvConnector
 
 
@@ -54,6 +55,29 @@ class TestCsvGetSchema:
     def test_empty_directory_raises(self, tmp_path):
         with pytest.raises(RuntimeError, match="No CSV"):
             CsvConnector(str(tmp_path)).get_schema()
+
+
+@pytest.mark.parametrize(
+    ("params", "marker", "dtype", "missing"),
+    [
+        ({}, r"\N", "integer", None),
+        ({"null_values": "MISSING"}, "MISSING", "integer", None),
+        ({"null_values": []}, r"\N", "text", r"\N"),
+    ],
+)
+def test_csv_null_values_apply_to_both_schema_and_rows(tmp_path, params, marker, dtype, missing):
+    (tmp_path / "orders.csv").write_text(f"id,customer_id\n10,1\n11,{marker}\n12,2\n", encoding="utf-8")
+    connector = create_connector("csv", str(tmp_path), source_params=params)
+    customer_id = connector.get_schema().tables["orders"].columns[1]
+    assert customer_id.data_type == dtype
+    with connector.open_session() as session:
+        assert session.count_rows("orders") == 3
+        assert list(session.stream_rows("orders"))[1]["customer_id"] == missing
+
+
+def test_csv_rejects_non_string_null_markers(tmp_path):
+    with pytest.raises(ValueError, match="null_values.*string"):
+        create_connector("csv", str(tmp_path), source_params={"null_values": [1]})
 
 
 class TestCsvSession:
