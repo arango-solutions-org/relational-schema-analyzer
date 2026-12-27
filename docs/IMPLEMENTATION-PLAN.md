@@ -809,6 +809,29 @@ projection — the whole core (Phases 0–5) landed together in the first releas
     and Turtle and R2RML are byte-identical. arango-schema-analyzer has the same fix
     (its PR #79). Open PR #49 (OWL import) needs one test updated when it rebases.
 
+- **v0.20.1** — **three follow-ups from 0.20.0, and a dependency floor.** A patch version:
+  no public API changes. Schema fingerprints are unchanged; the analysis bundle changes only
+  where key profiling now proposes a different key.
+  - *A numbered copy of an identifier is an identifier* (#135, PR #144): `atom_id2` enters
+    the composite key search, so BIRD's `connected` is keyed by `(atom_id, atom_id2)`, not
+    `(atom_id, bond_id)`. The trailing-ordinal rule now has one definition, in key
+    profiling, which FK inference imports.
+  - *A CSV read that timed out is not started again* (#137, PR #145): a timed-out read of
+    the first rows stops later reads of that file, and a timed-out whole-file read stops
+    later whole-file reads. Those return `None` at once, spend no budget, and the timeout is
+    logged once per file (`csv_sampler_read_timed_out`).
+  - *The corpus harness compares keys as column sets* (#136, PR #143), and a key proposed
+    for a table that declares none is unchecked rather than wrong. Harness only; no
+    analysis output changes.
+  - *The `taxonomy` extra requires `conceptual-taxonomy>=0.1.2`* (PR #149): 0.1.1 was
+    removed from PyPI, so a fresh install of the extra failed. 0.1.2 has the same code.
+  - *Measured*, each PR on its own: Chinook, Northwind and Pagila unchanged by either. On
+    BIRD, PR #143 scores keys 67 → 68 of 72 and precision 0.944 → 0.986 (`yearmonth`
+    found once compared as a set); PR #144 finds `connected(atom_id, atom_id2)` and drops
+    the wrong `(atom_id, bond_id)`. The two together have not been measured.
+  Verified: pytest 1802 passed, 90 skipped (CI extras plus `taxonomy`); ruff clean; mypy
+  clean; build and `twine check --strict` pass.
+
 - **v0.20.0** — **keys discovered from the data on every engine.** A minor version because it
   adds public API and changes which keys are proposed. Schema fingerprints are unchanged,
   except for a CSV source whose header has a doubled quote: that column now gets its real
