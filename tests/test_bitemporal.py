@@ -29,7 +29,7 @@ from relational_schema_analyzer.bitemporal import (
     weakest_source,
 )
 from relational_schema_analyzer.metadata import fingerprint_physical_schema
-from relational_schema_analyzer.types import Column, PhysicalSchema, Table
+from relational_schema_analyzer.types import Column, PhysicalSchema, SourceProvenance, Table
 
 _CSV_DIR = Path(__file__).resolve().parent / "fixtures" / "csv_demo"
 
@@ -102,6 +102,19 @@ class TestFingerprintIsStructureOnly:
             _schema(_table("users", valid_from=T0, source=CATALOG))
         )
         assert plain == dated
+
+    @pytest.mark.parametrize("dialect", ["sqlite", "duckdb", "postgres"])
+    def test_only_embedded_engine_version_changes_are_ignored(self, dialect):
+        schema = _schema(_table("users"))
+        schema.source = SourceProvenance(dialect=dialect, database="shop", server_version="1.0")
+        first = fingerprint_physical_schema(schema)
+        assert schema.source.server_version == "1.0"
+        schema.source.server_version = "2.0"
+        second = fingerprint_physical_schema(schema)
+        assert (first == second) == (dialect != "postgres")
+
+        schema.tables["users"] = _table("users", extra_col="email")
+        assert fingerprint_physical_schema(schema) != second
 
 
 class TestNoPriorRun:

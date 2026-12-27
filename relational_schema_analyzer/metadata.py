@@ -32,10 +32,16 @@ def fingerprint_physical_schema(schema: PhysicalSchema) -> str:
     Snowflake case the rule exists to catch — ``LAST_ALTERED`` moving on DML — would sail
     through. Excluding them also keeps a stamped schema fingerprinting identically to the
     unstamped one it came from.
+
+    SQLite and DuckDB report the library version of the inspecting process. Exclude it
+    from the hash so an unchanged file keeps the same fingerprint after a library upgrade.
     """
     payload = schema.model_dump_json()
     # Re-normalize via the pydantic model to ensure key ordering is canonical.
     canonical = PhysicalSchema.model_validate_json(payload).model_dump(mode="json")
+    source = canonical.get("source")
+    if source and source.get("dialect") in {"sqlite", "duckdb"}:
+        source["server_version"] = None
     blob = _canonical_json(_without_temporal(canonical))
     return "sha256-" + hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
