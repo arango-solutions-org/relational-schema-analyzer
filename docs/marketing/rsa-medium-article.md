@@ -27,7 +27,7 @@ It reads PostgreSQL, MySQL, SQL Server, Snowflake, DuckDB, SQLite, Databricks an
 
 ## Extracting one: a small example, three ways
 
-Here is a four-table shop: `customers`, `products`, `orders` and `order_items`. Everything below was run with RSA 0.20.0 installed from PyPI.
+Here is a four-table shop: `customers`, `products`, `orders` and `order_items`. Everything below was run with RSA 0.20.1 installed from PyPI.
 
 The first run uses CSV files, the worst case. A CSV file has headers and rows, and declares no keys or constraints.
 
