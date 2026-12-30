@@ -157,3 +157,29 @@ the chat.
     SQL Server and Databricks samplers (not checked). Their overlap SQL differs by
     dialect, and Snowflake's value rendering differs from Python's (#5), so prove
     each one with rendered SQL and a live run.
+- **2026-11-23: first audit.** Filed #58 (connectors) and #59 (samplers). PR #68
+  added `build_table` and `mark_keys` to `connectors/base.py`, and PR #69 shared
+  the sampler plumbing and wrote the MySQL/Databricks SQL once. `quoting.py`
+  holds the three quoting rules. Each issue's last comment lists what is still
+  open.
+- **2026-12-26: second audit.** The package was 17,600 lines across 53 files
+  (`fk_inference.py` 3,769, `key_profiling.py` 897). Most new duplication was in
+  code added since the first audit (#80, #118, #119, #122, #127, #18).
+  - **Filed:** #138 (bug: the overlay rejects an exact-case name when two names
+    differ only by case), #139 (connectors), #140 (inference and key profiling),
+    #141 (OWL, R2RML, CLI) and #142 (`schema_diff` behind r2g's copy). Also a
+    comment on #59: `PostgresValueSampler` still has its own governor,
+    two-pass overlap and `column_stats`, though #18 has landed. Its
+    `column_stats` SQL was proven byte-identical to `_SqlSampler`'s.
+  - **Watch for:** a shared helper added beside an old copy that never moves
+    onto it. Postgres and `_Governed`, and the three `quote_identifier` copies
+    beside `quoting.py`, are the examples. When an issue defers an item "until
+    X", check whether X has landed.
+  - **Port scope:** arango-schema-analyzer's port has none of the inference code
+    added since #80 (role names, shared keys, value search), so changes there
+    need no port.
+  - **Kept apart on purpose:** `fk_inference._period_key` reads only a name's
+    last word (#122), while `key_profiling._date_like` reads any word (#119).
+  - **Method:** splitting the read three ways (fk_inference and key_profiling
+    inline, then connectors and the rest via two subagents) worked well. Spot-check
+    each subagent's top claims before filing.
