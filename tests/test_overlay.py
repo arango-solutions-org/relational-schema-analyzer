@@ -131,6 +131,38 @@ class TestApply:
         out = apply_key_overlay(_schema(), overlay)
         assert out.tables["events"].primary_key == ["GLOBALEVENTID"]
 
+    def test_exact_table_name_disambiguates_case_collision(self):
+        schema = _schema()
+        schema.tables["Events"] = schema.tables["events"].model_copy(update={"name": "Events"})
+        overlay = {
+            "tables": {
+                "Events": {"primaryKey": ["SQLDATE"]},
+                "eventmentions": {
+                    "foreignKeys": [{
+                        "columns": ["GLOBALEVENTID"],
+                        "references": {"table": "Events", "columns": ["SQLDATE"]},
+                    }],
+                },
+            },
+        }
+        result = apply_key_overlay(schema, overlay)
+        assert result.tables["Events"].primary_key == ["SQLDATE"]
+        assert result.tables["events"].primary_key == []
+        assert result.tables["eventmentions"].foreign_keys[0].foreign_table == "Events"
+
+        with pytest.raises(OverlayError, match="unknown table 'EVENTS'"):
+            apply_key_overlay(schema, {"tables": {"EVENTS": {"primaryKey": ["SQLDATE"]}}})
+
+    def test_exact_column_names_disambiguate_case_collision(self):
+        schema = _schema()
+        table = schema.tables["events"]
+        table.columns.extend([Column(name="Id", data_type="int64"), Column(name="ID", data_type="int64")])
+        result = apply_key_overlay(schema, {"tables": {"events": {"primaryKey": ["Id", "ID"]}}})
+        assert result.tables["events"].primary_key == ["Id", "ID"]
+
+        with pytest.raises(OverlayError, match="unknown column 'id'"):
+            apply_key_overlay(schema, {"tables": {"events": {"primaryKey": ["id"]}}})
+
     def test_table_without_overlay_entry_is_untouched(self):
         out = apply_key_overlay(_schema(), {"tables": {"events": {"primaryKey": ["SQLDATE"]}}})
         assert OVERLAY_EXTRA_KEY not in out.tables["eventmentions"].extra
