@@ -39,9 +39,11 @@ _COLUMNS = {
     ],
 }
 _COMMENTS = {"users": [{"column_name": "email", "comment": "contact email"}]}
-_PKS = {"users": [{"column_name": "id"}], "orders": [{"column_name": "id"}]}
-_UNIQUES = {"users": [{"constraint_name": "users_email_key", "column_name": "email",
-                       "ordinal_position": 1}]}
+_PKS = {
+    "users": [{"constraint_name": "users_pkey", "column_name": "id"}],
+    "orders": [{"constraint_name": "orders_pkey", "column_name": "id"}],
+}
+_UNIQUES = {"users": [{"constraint_name": "users_email_key", "column_name": "email"}]}
 # Unique indexes backing no constraint (pg_index query). Empty for the canonical
 # shop; individual tests patch it to exercise merge/dedupe.
 _UNIQUE_INDEXES: dict[str, list[dict]] = {}
@@ -70,10 +72,9 @@ def _resolve(sql: str, params: tuple):
         return list(_COLUMNS.get(table, []))
     if "col_description" in s:
         return list(_COMMENTS.get(table, []))
-    if "'PRIMARY KEY'" in s:
-        return list(_PKS.get(table, []))
-    if "'UNIQUE'" in s:
-        return list(_UNIQUES.get(table, []))
+    if "c.contype = %s" in s:
+        contype, _, table = params
+        return list({"p": _PKS, "u": _UNIQUES}[contype].get(table, []))
     if "pg_index" in s:
         return list(_UNIQUE_INDEXES.get(table, []))
     if "c.contype = 'f'" in s:
@@ -175,6 +176,23 @@ def test_unique_indexes_become_candidate_keys_once(monkeypatch):
     assert users.unique_constraints == [["email"], ["status", "created_at"]]
     # Composite members are not single-column keys.
     assert {c.name for c in users.columns if c.is_unique} == {"id", "email"}
+
+
+def test_a_key_with_a_column_the_login_is_not_shown_is_left_out(monkeypatch):
+    # pg_constraint names the whole key; information_schema.columns lists only the columns
+    # the login has some right on.
+    monkeypatch.setattr(pg, "psycopg", _FakePsycopg())
+    hidden = {"column_name": "tenant"}
+    monkeypatch.setitem(_PKS, "users", [{"constraint_name": "users_pkey", **c}
+                                        for c in ({"column_name": "id"}, hidden)])
+    monkeypatch.setitem(_UNIQUES, "users", [
+        {"constraint_name": "users_tenant_email_key", **c}
+        for c in (hidden, {"column_name": "email"})
+    ] + _UNIQUES["users"])
+    users = pg.PostgresConnector("postgresql://u:p@h/shop").get_schema().tables["users"]
+    assert users.primary_key == []
+    assert users.unique_constraints == [["email"]]
+    assert {c.name for c in users.columns if c.is_primary_key or c.is_unique} == {"email"}
 
 
 def test_merge_unique_sets_never_repeats_the_primary_key():
