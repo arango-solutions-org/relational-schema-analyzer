@@ -27,7 +27,7 @@ It reads PostgreSQL, MySQL, SQL Server, Snowflake, DuckDB, SQLite, Databricks an
 
 ## Extracting one: a small example, three ways
 
-Here is a four-table shop: `customers`, `products`, `orders` and `order_items`. Everything below was run with RSA 0.20.1 installed from PyPI.
+Here is a four-table shop: `customers`, `products`, `orders` and `order_items`. Everything below was run with RSA 0.20.0 installed from PyPI, and the CSV examples again on 0.20.1, with the same results.
 
 The first run uses CSV files, the worst case. A CSV file has headers and rows, and declares no keys or constraints.
 
@@ -122,7 +122,7 @@ Each relationship carries a cardinality: `1:1` (one to one), `1:N` (one to many)
 
 The same result exports to the two W3C standards for this. OWL carries the ontology, so tools that work with ontologies and knowledge graphs can read it. R2RML carries the mapping: it describes how SQL tables map onto a graph.
 
-OWL also works in the other direction. If someone has curated an ontology by hand, with their own names for the concepts and each one pointed at the table and column that holds it, `import_owl_bundle` reads it into the same JSON as an extraction. Exporting the shop to OWL and importing it back gives the same entities and relationships.
+OWL also works in the other direction. If someone has curated an ontology by hand, with their own names for the concepts and each one pointed at the table and column that holds it, `import_owl_bundle` reads it into the same JSON as an extraction. It needs the `owl` extra: `pip install "relational-schema-analyzer[owl]"`. Exporting the shop to OWL and importing it back gives the same entities and relationships.
 
 The rule-based pass doesn't rename anything. Table `orders` becomes entity `Orders`, and the relationship is called `Orders_Products`. Better names are a job for the optional LLM pass, which you turn on from Python with `llm_provider="openai"`, `"anthropic"` or `"openrouter"`, and a model of your choice. You can also pass your own provider object, which needs only a `generate()` method, so any model can do the naming, including one you host. The CLI and the MCP server never call an LLM. According to the README, it adds to the baseline (better names, extra hints) and falls back to the baseline if it fails. I didn't run it for this article, so I'm not showing its output.
 
