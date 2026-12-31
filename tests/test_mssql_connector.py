@@ -225,8 +225,14 @@ _MSSQL_UNIQUE_INDEXES: dict[str, list[dict]] = {}
 _MSSQL_CHECKS: dict[str, list[dict]] = {}
 
 
+# What the login may not read (one row per hidden definition); patched per test.
+_MSSQL_HIDDEN: list[dict] = []
+
+
 def _mssql_resolve(sql: str, params: tuple):
     s = " ".join(sql.upper().split())
+    if "OBJECT_DEFINITION(" in s:
+        return list(_MSSQL_HIDDEN)
     table = params[1] if len(params) >= 2 else None
     if "SERVERPROPERTY" in s:
         return [{"ver": "16.0.1000", "db": "shop"}]
@@ -365,3 +371,58 @@ def test_check_constraints_carry_their_enumerated_values(monkeypatch):
     assert checks["ck_disabled"].enum_values is None
     assert checks["ck_untrusted"].enum_values is None
     assert checks["ck_range"].enum_values is None
+
+
+def _warnings_from(monkeypatch, *, schema_name="dbo", connection=None):
+    from relational_schema_analyzer.connectors import mssql
+
+    seen: list[tuple[str, dict]] = []
+
+    class _Log:
+        def info(self, *_a, **_k):
+            pass
+
+        def warning(self, event, **fields):
+            seen.append((event, fields))
+
+    monkeypatch.setattr(mssql, "logger", _Log())
+    _install_fake_pymssql(monkeypatch, lambda **kw: connection or _EnrichedConn())
+    schema = SQLServerConnector("mssql://u:p@h/shop", schema_name=schema_name).get_schema()
+    return seen, schema
+
+
+def test_hidden_definitions_are_reported_once_with_the_grant(monkeypatch):
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "_MSSQL_HIDDEN",
+        [
+            {"KIND": "check", "TABLE_NAME": "t1"},
+            *({"KIND": "default", "TABLE_NAME": f"t{n}"} for n in range(7, 0, -1)),
+        ],
+    )
+    seen, _ = _warnings_from(monkeypatch, schema_name="odd]name")
+    assert [event for event, _ in seen] == ["mssql_definitions_hidden"]
+    fields = seen[0][1]
+    assert (fields["check_constraints"], fields["column_defaults"]) == (1, 7)
+    assert (fields["table_count"], fields["tables"]) == (7, ["t1", "t2", "t3", "t4", "t5"])
+    assert "GRANT VIEW DEFINITION ON SCHEMA::[odd]]name] TO <user>" in fields["hint"]
+
+
+def test_no_warning_when_every_definition_is_readable(monkeypatch):
+    assert _warnings_from(monkeypatch)[0] == []
+
+
+def test_a_failed_permission_check_costs_a_warning_not_the_run(monkeypatch):
+    class _Cursor(_EnrichedCursor):
+        def execute(self, sql, params=None):
+            if "OBJECT_DEFINITION(" in sql.upper():
+                raise RuntimeError("no such function")
+            super().execute(sql, params)
+
+    class _Conn(_EnrichedConn):
+        def cursor(self, as_dict: bool = False):
+            return _Cursor()
+
+    seen, schema = _warnings_from(monkeypatch, connection=_Conn())
+    assert [event for event, _ in seen] == ["mssql_hidden_definitions_check_failed"]
+    assert set(schema.tables) == {"users", "orders", "active_users"}
