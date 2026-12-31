@@ -103,15 +103,16 @@ class TestFingerprintIsStructureOnly:
         )
         assert plain == dated
 
-    @pytest.mark.parametrize("dialect", ["sqlite", "duckdb", "postgres"])
-    def test_only_embedded_engine_version_changes_are_ignored(self, dialect):
+    @pytest.mark.parametrize("dialect", ["sqlite", "duckdb", "postgres", "snowflake", "mysql"])
+    def test_source_version_changes_are_ignored(self, dialect):
         schema = _schema(_table("users"))
         schema.source = SourceProvenance(dialect=dialect, database="shop", server_version="1.0")
         first = fingerprint_physical_schema(schema)
         assert schema.source.server_version == "1.0"
         schema.source.server_version = "2.0"
         second = fingerprint_physical_schema(schema)
-        assert (first == second) == (dialect != "postgres")
+        assert first == second
+        assert schema.source.server_version == "2.0"
 
         schema.tables["users"] = _table("users", extra_col="email")
         assert fingerprint_physical_schema(schema) != second
@@ -158,6 +159,23 @@ class TestFingerprintContinuity:
         stamped = stamp_bitemporal(schema, prior=prior, now=NOW)
         assert stamped.tables["users"].valid_from == T0
         assert stamped.tables["users"].valid_time_source == FINGERPRINT_CONTINUITY
+
+    def test_version_upgrade_does_not_trust_a_new_catalog_date(self):
+        old = _schema(_table("users"))
+        old.source = SourceProvenance(
+            dialect="snowflake", database="shop", server_version="1.0"
+        )
+        prior = PriorRun(fingerprint=fingerprint_physical_schema(old), valid_from=T0)
+        current = _schema(
+            _table("users", valid_from="2026-09-12T11:00:00+00:00", source=CATALOG)
+        )
+        current.source = SourceProvenance(
+            dialect="snowflake", database="shop", server_version="2.0"
+        )
+        stamped = stamp_bitemporal(current, prior=prior, now=NOW)
+        assert stamped.tables["users"].valid_from == T0
+        assert stamped.tables["users"].valid_time_source == FINGERPRINT_CONTINUITY
+        assert stamped.source.server_version == "2.0"
 
     def test_a_changed_fingerprint_trusts_the_catalog_date(self):
         schema = _schema(_table("users", valid_from="2026-09-12T11:00:00+00:00", source=CATALOG))

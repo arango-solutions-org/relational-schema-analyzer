@@ -38,7 +38,7 @@ Sources: PostgreSQL, MySQL, SQL Server, Snowflake, DuckDB, SQLite, Databricks, C
 
 ## Limits today
 
-`analyze` infers undeclared keys from names only, and doesn't yet pass comments or CHECK lists to its output (issues #42 and #41). RSA doesn't merge ontologies from different sources. Pre-1.0: pin a version.
+`analyze` finds an undeclared key only when the column's name points at the target table, and doesn't yet pass comments or CHECK lists to its output (issues #114 and #41). RSA doesn't merge ontologies from different sources. Pre-1.0: pin a version.
 
 ## Get started
 

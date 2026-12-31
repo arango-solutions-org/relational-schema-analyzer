@@ -313,23 +313,9 @@ class PostgresConnector:
             r["column_name"]: r["comment"] for r in cur.fetchall() if r.get("comment")
         }
 
-        cur.execute(
-            """
-            SELECT kcu.column_name
-            FROM information_schema.table_constraints tc
-            JOIN information_schema.key_column_usage kcu
-              ON tc.constraint_name = kcu.constraint_name
-              AND tc.table_schema = kcu.table_schema
-            WHERE tc.constraint_type = 'PRIMARY KEY'
-              AND tc.table_schema = %s
-              AND tc.table_name = %s
-            ORDER BY kcu.ordinal_position;
-            """,
-            (self.schema_name, table_name),
-        )
-        pks = [row["column_name"] for row in cur.fetchall()]
-
-        unique_sets = self._fetch_unique_constraints(cur, table_name, pks)
+        listed = {c["column_name"] for c in columns_data}
+        pks = next(iter(self._fetch_key_constraints(cur, table_name, "p", listed)), [])
+        unique_sets = self._fetch_unique_constraints(cur, table_name, listed, pks)
         single_unique = unique_columns(pks, unique_sets)
 
         columns = []
@@ -403,33 +389,52 @@ class PostgresConnector:
             check_constraints=checks,
         )
 
-    def _fetch_unique_constraints(
+    def _fetch_key_constraints(
         self,
         cur: "psycopg.Cursor[dict[str, Any]]",
         table_name: str,
-        primary_key: list[str] | None = None,
+        contype: str,
+        listed: set[str],
     ) -> list[list[str]]:
+        """The columns of each PRIMARY KEY (``contype`` ``p``) or UNIQUE (``u``)
+        constraint, in declared order.
+
+        Read from ``pg_constraint``: ``information_schema.table_constraints`` hides a
+        table's constraints from a login that has only ``SELECT`` on it, so a
+        read-only login would see no keys. A key with a column outside ``listed``, the
+        columns this login is shown, is left out: ``Table.columns`` does not have it.
+        """
         cur.execute(
             """
-            SELECT tc.constraint_name, kcu.column_name, kcu.ordinal_position
-            FROM information_schema.table_constraints tc
-            JOIN information_schema.key_column_usage kcu
-              ON tc.constraint_name = kcu.constraint_name
-              AND tc.table_schema = kcu.table_schema
-            WHERE tc.constraint_type = 'UNIQUE'
-              AND tc.table_schema = %s
-              AND tc.table_name = %s
-            ORDER BY tc.constraint_name, kcu.ordinal_position;
+            SELECT c.conname AS constraint_name, a.attname AS column_name
+            FROM pg_constraint c
+            JOIN pg_class cr ON c.conrelid = cr.oid
+            JOIN pg_namespace n ON cr.relnamespace = n.oid
+            CROSS JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS u(attnum, ord)
+            JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = u.attnum
+            WHERE c.contype = %s AND n.nspname = %s AND cr.relname = %s
+            ORDER BY c.conname, u.ord;
             """,
-            (self.schema_name, table_name),
+            (contype, self.schema_name, table_name),
         )
         grouped: OrderedDict[str, list[str]] = OrderedDict()
         for row in cur.fetchall():
             grouped.setdefault(row["constraint_name"], []).append(row["column_name"])
+        return [columns for columns in grouped.values() if listed.issuperset(columns)]
+
+    def _fetch_unique_constraints(
+        self,
+        cur: "psycopg.Cursor[dict[str, Any]]",
+        table_name: str,
+        listed: set[str],
+        primary_key: list[str] | None = None,
+    ) -> list[list[str]]:
         from .base import merge_unique_sets
 
         return merge_unique_sets(
-            list(grouped.values()), self._fetch_unique_indexes(cur, table_name), primary_key or []
+            self._fetch_key_constraints(cur, table_name, "u", listed),
+            self._fetch_unique_indexes(cur, table_name),
+            primary_key or [],
         )
 
     def _fetch_unique_indexes(
@@ -439,7 +444,7 @@ class PostgresConnector:
 
         ``CREATE UNIQUE INDEX`` guarantees uniqueness exactly as a ``UNIQUE``
         constraint does, but it is not a constraint, so it never appears in
-        ``information_schema.table_constraints`` -- and FK inference, which targets
+        ``pg_constraint`` -- and FK inference, which targets
         only declared candidate keys, could not see it. pagila's
         ``store.manager_staff_id`` is one.
 
