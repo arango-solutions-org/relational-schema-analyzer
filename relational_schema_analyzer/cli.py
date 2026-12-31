@@ -57,6 +57,10 @@ def _add_source_args(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument("--delimiter", default=",", help="CSV delimiter (csv source only)")
     p.add_argument(
+        "--null-value", action="append", metavar="MARKER",
+        help="CSV NULL marker (repeat to specify multiple; replaces the default marker)",
+    )
+    p.add_argument(
         "--no-header",
         action="store_true",
         help="CSV files have no header row (csv source only)",
@@ -103,6 +107,14 @@ def _add_output_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--pretty", action="store_true", help="Pretty-print JSON output")
 
 
+def _source_params(args: argparse.Namespace) -> dict[str, Any]:
+    params: dict[str, Any] = {"delimiter": args.delimiter, "has_header": not args.no_header}
+    markers = getattr(args, "null_value", None)
+    if markers is not None:
+        params["null_values"] = markers
+    return params
+
+
 def _load_physical(args: argparse.Namespace) -> PhysicalSchema:
     """Check the arguments, then run the pipeline ``run_tool`` runs too (``pipeline.py``)."""
     if not args.from_snapshot and not (args.source and args.url):
@@ -124,7 +136,7 @@ def _load_physical(args: argparse.Namespace) -> PhysicalSchema:
             source_type=args.source,
             url=args.url,
             schema_name=args.schema,
-            source_params={"delimiter": args.delimiter, "has_header": not args.no_header},
+            source_params=_source_params(args),
             overlay=overlay,
             prior=prior,
         )
@@ -185,7 +197,7 @@ def _analyzer(args: argparse.Namespace) -> RelationalSchemaAnalyzer:
         raise SystemExit(
             "error: --sample-overlap needs --source and --url; a snapshot has no rows"
         )
-    params = {"delimiter": args.delimiter, "has_header": not args.no_header}
+    params = _source_params(args)
     sampler = create_value_sampler(
         args.source, args.url, pg_schema=args.schema, source_params=params
     )

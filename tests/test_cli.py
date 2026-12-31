@@ -139,3 +139,26 @@ class TestOwl:
         assert rc == 0
         out = capsys.readouterr().out
         assert "@prefix : <http://example.org/c#> ." in out
+
+
+def test_csv_null_values_shared_by_snapshot_and_sampler(tmp_path):
+    from relational_schema_analyzer.cli import _analyzer, build_parser
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "customers.csv").write_text("id,name\n1,a\n2,b\n", encoding="utf-8")
+    (source / "orders.csv").write_text(
+        "id,customer_id,code\n10,1,001\n11,MISSING,\\N\n12,2,002\n13,NA,003\n",
+        encoding="utf-8",
+    )
+    common = ["--source", "csv", "--url", str(source), "--null-value", "MISSING", "--null-value", "NA"]
+    out = tmp_path / "physical.json"
+    assert main(["snapshot", *common, "-o", str(out)]) == 0
+    schema = PhysicalSchema.load_from_file(str(out))
+    cols = {c.name: c.data_type for c in schema.tables["orders"].columns}
+    assert cols["customer_id"] == "integer"
+    assert cols["code"] == "text"  # default \\N is no longer a null marker
+    args = build_parser().parse_args(["analyze", *common, "--sample-overlap"])
+    sampler = _analyzer(args).value_sampler
+    assert sampler is not None
+    assert sampler("orders", "customer_id", "customers", "id") == 1.0

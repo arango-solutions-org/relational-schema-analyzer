@@ -93,6 +93,7 @@ class DumpReader:
         return {
             "separator": self.delimiter,
             "has_header": self.has_header,
+            "infer_schema_length": None,
             "null_values": list(self.null_values) or None,
         }
 

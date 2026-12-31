@@ -27,7 +27,7 @@ It reads PostgreSQL, MySQL, SQL Server, Snowflake, DuckDB, SQLite, Databricks an
 
 ## Extracting one: a small example, three ways
 
-Here is a four-table shop: `customers`, `products`, `orders` and `order_items`. Everything below was run with RSA 0.16.2 installed from PyPI.
+Here is a four-table shop: `customers`, `products`, `orders` and `order_items`. Everything below was run with RSA 0.20.0 installed from PyPI, and the CSV examples again on 0.20.1, with the same results.
 
 The first run uses CSV files, the worst case. A CSV file has headers and rows, and declares no keys or constraints.
 
@@ -43,7 +43,7 @@ For CSV, RSA guesses a single-column primary key from the column name and from w
 "reviewRequired": true,
 "assumptions": [
   "Table 'order_items' has no primary key; entity identity is unresolved.",
-  "No foreign keys were declared; 3 relationship(s) were inferred from naming heuristics (review)."
+  "No foreign keys were declared; 3 relationship(s) were inferred from naming heuristics without checking the data (review)."
 ]
 ```
 
@@ -86,30 +86,29 @@ Now `order_items` stops being an entity and becomes a many-to-many relationship 
 
 Confidence went to 0.9, `reviewRequired` to false, and the list of assumptions came back empty.
 
-For the third run, I wanted to show how matching on names alone goes wrong. I added a `reviews.csv` to the CSV shop whose `product_id` column holds 900, 901 and 902, none of which are real products. On names alone, RSA accepts `reviews.product_id → products` at the same 0.85 as the real keys. RSA can also test a guess against the data, by measuring how many of the column's values exist in the table it points at:
+For the third run, I wanted to show how matching on names alone goes wrong. I added a `reviews.csv` to the CSV shop whose `product_id` column holds 900, 901 and 902, none of which are real products. On names alone, RSA accepts `reviews.product_id → products` at the same 0.85 as the real keys. Ask it to test each guess against the data, by measuring how many of the column's values exist in the table it points at:
 
-```python
-from relational_schema_analyzer import (
-    create_connector, infer_foreign_keys, create_value_sampler, InferenceOptions,
-)
-
-schema = create_connector("csv", "./shop").get_schema()
-candidates = infer_foreign_keys(
-    schema,
-    options=InferenceOptions(sample_overlap=True),
-    sampler=create_value_sampler("csv", "./shop"),
-)
-for fk in candidates:
-    print(f"{fk.table}.{fk.columns[0]} -> {fk.foreign_table}  {fk.confidence:.2f}  {fk.evidence[-1]}")
+```bash
+relational-schema-analyzer analyze --source csv --url ./shop --sample-overlap --pretty
 ```
 
-```text
-order_items.order_id -> orders  1.00  value overlap avg=1.00 (1 cols sampled)
-order_items.product_id -> products  1.00  value overlap avg=1.00 (1 cols sampled)
-orders.customer_id -> customers  1.00  value overlap avg=1.00 (1 cols sampled)
+The decoy is gone, and the three real keys rose to 1.00. Each one now records what the data showed:
+
+```json
+"Orders_Customers": {
+  "style": "FOREIGN_KEY",
+  "inferred": true,
+  "enforced": false,
+  "method": "name_suffix",
+  "evidence": [
+    "name pattern 'customer_id' → customers.customer_id",
+    "identical data_type 'integer'",
+    "value overlap avg=1.00 (1 cols sampled)"
+  ]
+}
 ```
 
-The three real keys rose to 1.00 and the decoy is gone. The check takes up to 10,000 distinct values from the column being tested and compares them with the full key column of the table it points at. The code calls the result a statistical signal, not a proof. Every live source has a sampler, but for now the check is a separate function: `analyze`, the CLI and the MCP server don't run it ([issue #42](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/42)).
+Overall confidence rose from 0.64 to 0.7, and the assumption now says the relationships were "checked against sampled values". The check takes up to 10,000 distinct values from the column being tested and compares them with the full key column of the table it points at. The code calls the result a statistical signal, not a proof. It's off by default because it queries the data, and every live source supports it. In Python, pass `value_sampler=create_value_sampler(...)` to `RelationalSchemaAnalyzer`. The MCP `analyze` tool takes `sample_foreign_key_overlap`.
 
 ## The ontology and its mapping
 
@@ -122,6 +121,8 @@ Each `analyze` run returns one JSON document in three parts:
 Each relationship carries a cardinality: `1:1` (one to one), `1:N` (one to many) or `N:M` (many to many). RSA writes a relationship in the direction of the foreign key, from the table holding the key. So it writes `Orders → Customers` with `1:N`, because `orders.customer_id` points at a customer. Read that as one customer to many orders.
 
 The same result exports to the two W3C standards for this. OWL carries the ontology, so tools that work with ontologies and knowledge graphs can read it. R2RML carries the mapping: it describes how SQL tables map onto a graph.
+
+OWL also works in the other direction. If someone has curated an ontology by hand, with their own names for the concepts and each one pointed at the table and column that holds it, `import_owl_bundle` reads it into the same JSON as an extraction. It needs the `owl` extra: `pip install "relational-schema-analyzer[owl]"`. Exporting the shop to OWL and importing it back gives the same entities and relationships.
 
 The rule-based pass doesn't rename anything. Table `orders` becomes entity `Orders`, and the relationship is called `Orders_Products`. Better names are a job for the optional LLM pass, which you turn on from Python with `llm_provider="openai"`, `"anthropic"` or `"openrouter"`, and a model of your choice. You can also pass your own provider object, which needs only a `generate()` method, so any model can do the naming, including one you host. The CLI and the MCP server never call an LLM. According to the README, it adds to the baseline (better names, extra hints) and falls back to the baseline if it fails. I didn't run it for this article, so I'm not showing its output.
 
@@ -141,21 +142,21 @@ relational-schema-analyzer analyze --source sqlite --url shop.db --prior-run run
 The first run has nothing to compare with, so its valid time is the moment it looked, labelled `"observed"`. The second run's `metadata`, with the fingerprints shortened:
 
 ```json
-"physicalSchemaFingerprint": "sha256-e369c83a…",
-"transactionTime": "2026-12-02T02:54:51.432619+00:00",
-"validTime": { "from": "2026-12-02T02:54:49.308330+00:00" },
+"physicalSchemaFingerprint": "sha256-a38c0fba…",
+"transactionTime": "2026-12-26T15:15:06.633487+00:00",
+"validTime": { "from": "2026-12-26T15:15:04.504559+00:00" },
 "validTimeSource": "fingerprint-continuity",
-"predecessorFingerprint": "sha256-e369c83a…"
+"predecessorFingerprint": "sha256-a38c0fba…"
 ```
 
 It found the same fingerprint, so it carried the first run's date forward and said why. The third run, after the `ALTER`:
 
 ```json
-"physicalSchemaFingerprint": "sha256-bbe23fdf…",
-"transactionTime": "2026-12-02T02:54:53.566120+00:00",
-"validTime": { "from": "2026-12-02T02:54:53.566120+00:00" },
+"physicalSchemaFingerprint": "sha256-bb27e0a2…",
+"transactionTime": "2026-12-26T15:15:08.762027+00:00",
+"validTime": { "from": "2026-12-26T15:15:08.762027+00:00" },
 "validTimeSource": "observed",
-"predecessorFingerprint": "sha256-e369c83a…"
+"predecessorFingerprint": "sha256-a38c0fba…"
 ```
 
 A new fingerprint starts a new version. SQLite keeps no date for schema changes, so the version is dated when RSA saw it. Each run records its predecessor's fingerprint, so the versions form a chain.
@@ -174,7 +175,8 @@ The ontology and its mapping are a building block. Here is where they go.
 
 **Agents.** RSA runs as an MCP server, so an agent can extract the ontology of a database before it queries it, then reason over entities and relationships and write SQL from the mapping.
 
-**Graph materialization.** RSA started inside r2g, a tool that copies a relational database into ArangoDB as a graph. If you haven't come across ArangoDB, it stores JSON documents and the links between them, so you can query your data as a graph. In r2g, entities become collections of documents, and foreign keys and link tables become links between them. The extraction was useful outside ArangoDB, so it moved into its own library, and r2g now depends on RSA to connect to the source, read its schema and infer its keys.
+**Graph materialization.** RSA started inside r2g, a tool that copies a relational database into ArangoDB as a graph. If you haven't come across ArangoDB, it stores JSON documents and the links between them, so you can query your data as a graph. In r2g, entities become collections of documents, and foreign keys and link tables become links between them. The extraction was useful outside ArangoDB, so it moved into its own library, and r2g now depends on RSA to connect to the source, read its schema and infer its keys. It also uses RSA's OWL importer to start from a curated ontology.
+
 **Graph query languages.** arango-sparql and arango-cypher translate SPARQL and Cypher, two standard graph query languages, into ArangoDB's own query language. Neither imports RSA, because they query ArangoDB and RSA describes SQL databases. Both get their picture of the data from arango-schema-analyzer, RSA's counterpart for ArangoDB:
 
 - arango-sparql can also read a mapping file that r2g writes when it copies the data, and r2g builds that file starting from the ontology RSA extracted.
@@ -221,11 +223,12 @@ pip install "relational-schema-analyzer[mcp]"
 relational-schema-analyzer-mcp     # talks over standard input/output, for a local agent or IDE
 ```
 
-Register that command with your MCP client. The agent gets `snapshot`, `analyze`, `owl` and `r2rml` as tools (named `relational_schema_analyzer_analyze` and so on), plus a general `run` tool that takes a full request. The server can also run over HTTP. The README covers the access token to set before you expose it.
+Register that command with your MCP client. The agent gets `snapshot`, `analyze`, `owl` and `r2rml` as tools (named `relational_schema_analyzer_analyze` and so on), plus a general `run` tool that takes a full request. The `analyze` tool also takes an overlay (`key_overlay`) and the data check (`sample_foreign_key_overlap`). The server can also run over HTTP. The README covers the access token to set before you expose it.
 
 ## Limits
 
-- `analyze` infers undeclared foreign keys from names only, and leaves out comments and CHECK lists (issues #42 and #41 above).
+- `analyze` leaves out comments and CHECK lists ([issue #41](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/41)).
+- `analyze` finds undeclared foreign keys only when the column's name points at the target, as `customer_id` points at `customers`. A key named for its role, like `support_rep`, can be found from the values alone, but only by calling `infer_foreign_keys` from Python with `InferenceOptions(search_by_values=True)`, not through `analyze` yet ([issue #114](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/114)).
 - Names from the rule-based pass are mechanical.
 - It's pre-1.0, so pin a version. The JSON contract is what the other projects depend on not to change.
 
