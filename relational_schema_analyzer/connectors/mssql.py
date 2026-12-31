@@ -30,6 +30,19 @@ requires ``ALLOW_SNAPSHOT_ISOLATION`` to be enabled on the database; forcing it
 when it is off fails mid-read, so r2g does not force it. Enable snapshot
 isolation server-side if you need a point-in-time view across tables.
 
+Permissions
+-----------
+
+``SELECT`` is enough for tables, columns, keys and indexes. The text of ``CHECK``
+constraints and column defaults needs ``VIEW DEFINITION`` as well, which shows
+definitions and gives no access to rows::
+
+    GRANT VIEW DEFINITION ON SCHEMA::dbo TO <user>;
+
+Without it SQL Server returns NULL for that text: the constraints come back with an
+empty expression and no value list, and the defaults are missing. The connector logs
+one ``mssql_definitions_hidden`` warning per run saying so (#157).
+
 Connection string format
 ------------------------
 
@@ -231,7 +244,62 @@ class SQLServerConnector:
                 table.valid_from = valid_times[name]
                 table.valid_time_source = CATALOG
             schema.tables[name] = table
+        self._warn_hidden_definitions(conn)
         return schema
+
+    def _warn_hidden_definitions(self, conn: Any) -> None:
+        """Say so when the login may not read ``CHECK`` and default definitions (#157).
+
+        SQL Server lists both for a login with only ``SELECT``, but returns NULL for
+        their text, so the snapshot is incomplete and its fingerprint differs from a
+        fuller login's. ``default_object_id`` stays visible, which tells a hidden
+        default from a column that has none.
+        """
+        cur = conn.cursor(as_dict=True)
+        try:
+            cur.execute(
+                """
+                SELECT 'check' AS KIND, t.name AS TABLE_NAME
+                FROM sys.check_constraints cc
+                JOIN sys.tables t ON t.object_id = cc.parent_object_id
+                JOIN sys.schemas s ON s.schema_id = t.schema_id
+                WHERE s.name = %s AND cc.definition IS NULL
+                UNION ALL
+                SELECT 'default' AS KIND, t.name AS TABLE_NAME
+                FROM sys.columns c
+                JOIN sys.tables t ON t.object_id = c.object_id
+                JOIN sys.schemas s ON s.schema_id = t.schema_id
+                WHERE s.name = %s AND c.default_object_id <> 0
+                  AND OBJECT_DEFINITION(c.default_object_id) IS NULL
+                """,
+                (self.schema_name, self.schema_name),
+            )
+            hidden = cur.fetchall() or []
+        except Exception as err:  # noqa: BLE001 - only a warning depends on this
+            logger.warning("mssql_hidden_definitions_check_failed", error=str(err))
+            return
+        finally:
+            try:
+                cur.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if not hidden:
+            return
+        kinds = [row["KIND"] for row in hidden]
+        tables = sorted({row["TABLE_NAME"] for row in hidden})
+        logger.warning(
+            "mssql_definitions_hidden",
+            schema=self.schema_name,
+            check_constraints=kinds.count("check"),
+            column_defaults=kinds.count("default"),
+            table_count=len(tables),
+            tables=tables[:5],  # a large database can have thousands
+            hint=(
+                "this login may not read their text, so it is missing from the schema; "
+                f"GRANT VIEW DEFINITION ON SCHEMA::{_quote_ident(self.schema_name)} TO <user> "
+                "shows it and gives no access to rows"
+            ),
+        )
 
     def _valid_times(self, conn: Any) -> dict[str, str]:
         """``sys.objects.modify_date`` per table, for bitemporal valid time (addendum §3).

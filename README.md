@@ -264,6 +264,18 @@ An `id` containing a NULL marker in the key sample is no longer considered
 unique and non-null for primary-key inference. CSV exports normalize configured
 markers to empty fields while preserving the original non-NULL text.
 
+**SQL Server permissions.** `SELECT` is enough for tables, columns, keys and indexes. To read
+`CHECK` constraints and column defaults too, the login needs `VIEW DEFINITION`, which shows
+definitions and gives no access to rows:
+
+```sql
+GRANT VIEW DEFINITION ON SCHEMA::dbo TO <user>;
+```
+
+Without it those constraints come back with an empty expression and no value list, those
+defaults are missing, and the schema fingerprint differs from the one a fuller login gets. A
+`mssql_definitions_hidden` warning in the log says when this happens.
+
 **Declared-key overlay.** Some sources describe their tables faithfully and their *keys* not
 at all — BigQuery's public datasets declare no primary or foreign keys, and AWS Glue, Hive
 Metastore and Iceberg have no constraint vocabulary to declare them with. That is fatal
