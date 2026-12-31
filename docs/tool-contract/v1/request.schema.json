@@ -19,7 +19,7 @@
         "type": { "type": "string", "description": "postgresql | mysql | sqlserver | snowflake | duckdb | sqlite | databricks | dbt | osi | csv" },
         "url": { "type": "string", "minLength": 1, "maxLength": 4096, "description": "Connection string / DSN, or a filesystem path for file-backed sources." },
         "schema": { "type": "string", "description": "Source schema / namespace (default `public`)." },
-        "params": { "type": "object", "description": "Source-specific options, e.g. CSV `delimiter` / `has_header`." }
+        "params": { "type": "object", "description": "Source-specific options. CSV supports delimiter, has_header and null_values. Give null_values as a string or array of strings. It defaults to [\"\\\\N\"]. Pass [] to keep the default marker as literal text." }
       }
     },
 

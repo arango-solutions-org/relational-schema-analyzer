@@ -117,6 +117,7 @@ from typing import Any, Callable, Literal, Optional, Sequence, TypeVar, cast
 
 from pydantic import BaseModel, Field
 
+from .connectors.base import CSV_DEFAULT_NULL_VALUES as CSV_DEFAULT_NULL_VALUES
 from .key_profiling import _DESCRIPTIVE, _ORDINAL, _PERIOD_WORDS, _id_like, _key_form
 from .log import get_logger
 from .quoting import quote_ansi, quote_backtick, quote_bracket
@@ -3030,12 +3031,6 @@ class SqliteValueSampler(DuckDbValueSampler):
 # ── Concrete CSV value sampler ──────────────────────────────────────
 
 
-#: What :class:`CsvValueSampler` reads as NULL by default: ``\N``, as written by
-#: PostgreSQL's text-format ``COPY`` and Snowflake's default unload (issue #47).
-#: r2g's CSV source uses the same default.
-CSV_DEFAULT_NULL_VALUES: tuple[str, ...] = ("\\N",)
-
-
 def _is_timeout(err: BaseException) -> bool:
     """A read abandoned by :meth:`CsvValueSampler._within_timeout`.
 
@@ -3751,7 +3746,7 @@ def create_value_sampler(
     should fall back to name-only inference). Connector / import errors are
     allowed to propagate so callers can decide whether to log-and-continue.
     """
-    from .connectors.base import expand_env_vars, normalize_source_type
+    from .connectors.base import csv_null_values, expand_env_vars, normalize_source_type
 
     key = normalize_source_type(source_type)
     params = source_params or {}
@@ -3794,13 +3789,12 @@ def create_value_sampler(
             connection_string, schema_name=pg_schema, limit=limit, **governance
         )
     if key == "csv":
-        null_values = params.get("null_values", CSV_DEFAULT_NULL_VALUES)
         return CsvValueSampler(
             connection_string,
             delimiter=params.get("delimiter", ","),
             has_header=bool(params.get("has_header", True)),
             limit=limit,
-            null_values=(null_values,) if isinstance(null_values, str) else tuple(null_values),
+            null_values=csv_null_values(params),
             **governance,
         )
     return None

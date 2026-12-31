@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from relational_schema_analyzer import create_connector
 from relational_schema_analyzer.connectors.csv_source import CsvConnector
 
 
@@ -54,6 +55,29 @@ class TestCsvGetSchema:
     def test_empty_directory_raises(self, tmp_path):
         with pytest.raises(RuntimeError, match="No CSV"):
             CsvConnector(str(tmp_path)).get_schema()
+
+
+@pytest.mark.parametrize(
+    ("params", "marker", "dtype", "missing"),
+    [
+        ({}, r"\N", "integer", None),
+        ({"null_values": "MISSING"}, "MISSING", "integer", None),
+        ({"null_values": []}, r"\N", "text", r"\N"),
+    ],
+)
+def test_csv_null_values_apply_to_both_schema_and_rows(tmp_path, params, marker, dtype, missing):
+    (tmp_path / "orders.csv").write_text(f"id,customer_id\n10,1\n11,{marker}\n12,2\n", encoding="utf-8")
+    connector = create_connector("csv", str(tmp_path), source_params=params)
+    customer_id = connector.get_schema().tables["orders"].columns[1]
+    assert customer_id.data_type == dtype
+    with connector.open_session() as session:
+        assert session.count_rows("orders") == 3
+        assert list(session.stream_rows("orders"))[1]["customer_id"] == missing
+
+
+def test_csv_rejects_non_string_null_markers(tmp_path):
+    with pytest.raises(ValueError, match="null_values.*string"):
+        create_connector("csv", str(tmp_path), source_params={"null_values": [1]})
 
 
 class TestCsvSession:
@@ -193,3 +217,50 @@ class TestCsvBaseDirJail:
         monkeypatch.setenv("R2G_CSV_BASE_DIR", str(base))
         with pytest.raises(CsvSourceError):
             CsvSession(str(outside))
+
+
+@pytest.mark.parametrize("marker", [r"\N", ""])
+@pytest.mark.parametrize("late_row", [151, 1501])
+@pytest.mark.parametrize(("late_value", "dtype", "value"), [("3.5", "double precision", 3.5), ("A12", "text", "A12")])
+def test_csv_schema_and_stream_infer_type_from_entire_file(tmp_path, marker, late_row, late_value, dtype, value):
+    rows = ["1"] * late_row
+    rows[1] = marker
+    rows[-1] = late_value
+    (tmp_path / "orders.csv").write_text(
+        "id,customer_id\n" + "".join(f"{i},{v}\n" for i, v in enumerate(rows, 1)), encoding="utf-8"
+    )
+    connector = CsvConnector(str(tmp_path))
+    assert connector.get_schema().tables["orders"].columns[1].data_type == dtype
+    with connector.open_session() as session:
+        assert session.count_rows("orders") == late_row
+        actual = list(session.stream_rows("orders"))
+        assert len(actual) == late_row
+        assert actual[1]["customer_id"] is None
+        assert actual[-1]["customer_id"] == value
+
+
+@pytest.mark.parametrize("header", [True, False])
+def test_csv_dump_normalizes_null_without_coercing_text(tmp_path, header):
+    import csv
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "orders.tsv").write_text("id\tzip\tnote\n001\t00123\tMISSING\n002\t\\N\t\"a,b\"\n", encoding="utf-8")
+    connector = CsvConnector(str(source), delimiter="\t", null_values=(r"\N", "MISSING"))
+    out = tmp_path / "out.csv"
+    with connector.open_session() as session:
+        assert session.dump_table_to_csv("orders", out, header=header) == 2
+    with out.open(newline="", encoding="utf-8") as stream:
+        expected = [["001", "00123", ""], ["002", "", "a,b"]]
+        assert list(csv.reader(stream)) == ([["id", "zip", "note"]] if header else []) + expected
+
+
+def test_csv_dump_with_no_markers_and_no_header_preserves_literal_values(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "orders.csv").write_text("001,\\N\n002,003\n", encoding="utf-8")
+    connector = CsvConnector(str(source), has_header=False, null_values=())
+    out = tmp_path / "out.csv"
+    with connector.open_session() as session:
+        assert session.dump_table_to_csv("orders", out, header=False) == 2
+    assert out.read_text(encoding="utf-8") == "001,\\N\n002,003\n"

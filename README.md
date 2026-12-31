@@ -251,6 +251,19 @@ in `extra['osiName']`; Ossie's logical `datatype` maps to a type, and without on
 degrade to `temporal` for `is_time` fields and `string` otherwise). The `osi` source needs
 PyYAML: `pip install 'relational-schema-analyzer[osi]'`.
 
+**CSV NULL markers and type inference (next minor release).** For CSV sources the
+default `\N` marker is interpreted as NULL during introspection, row reads and
+foreign-key sampling. To replace it, repeat `--null-value MARKER` on the CLI or
+provide `source_params.null_values` (string or list, with an empty list keeping
+`\N` literal). Type inference now scans the whole file, rather than just the
+first rows; this costs additional reading and can change inferred types and
+schema fingerprints. Key and enum detection still uses a bounded sample. A
+column of zero-padded numbers (e.g. `00123`) and NULL can now be inferred as
+integer, as it already could with empty fields; typed streams return `123`.
+An `id` containing a NULL marker in the key sample is no longer considered
+unique and non-null for primary-key inference. CSV exports normalize configured
+markers to empty fields while preserving the original non-NULL text.
+
 **SQL Server permissions.** `SELECT` is enough for tables, columns, keys and indexes. To read
 `CHECK` constraints and column defaults too, the login needs `VIEW DEFINITION`, which shows
 definitions and gives no access to rows:

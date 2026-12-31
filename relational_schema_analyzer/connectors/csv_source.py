@@ -2,7 +2,7 @@
 
 A CSV source is a directory of delimited files: each file is one table,
 the filename stem is the table name, and the header row supplies the
-column names. Column types are inferred from a bounded sample using
+column names. Column types are inferred across the entire file using
 Polars' CSV type inference, then mapped onto the same source-agnostic
 type strings (``integer`` / ``double precision`` / ``boolean`` /
 ``timestamp`` / ``text``) that the transformer's type map already
@@ -27,7 +27,7 @@ can be streamed into ArangoDB exactly like a relational source.
 from __future__ import annotations
 
 import os
-import shutil
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
@@ -39,6 +39,7 @@ from ..naming import singularize
 from ..bitemporal import FILE
 from ..bitemporal import file_mtime_iso
 from ..types import CheckConstraint, Column, Schema, SourceProvenance, Table
+from .base import CSV_DEFAULT_NULL_VALUES
 
 logger = get_logger(__name__)
 
@@ -132,12 +133,14 @@ class CsvConnector:
         sample_rows: int = 1000,
         sample_enums: bool = False,
         enum_threshold: int = 25,
+        null_values: Sequence[str] = CSV_DEFAULT_NULL_VALUES,
     ) -> None:
         self.connection_string = connection_string
         self.schema_name = schema_name
         self.delimiter = delimiter
         self.has_header = has_header
         self.sample_rows = sample_rows
+        self.null_values = tuple(null_values)
         # Opt-in light sampling: low-cardinality columns → enum candidates
         # (feeding downstream sh:in). Off by default (AOE contract §5).
         self.sample_enums = sample_enums
@@ -182,6 +185,7 @@ class CsvConnector:
             schema_name=self.schema_name,
             delimiter=self.delimiter,
             has_header=self.has_header,
+            null_values=self.null_values,
         )
 
     def _process_file(self, table_name: str, path: Path) -> Table:
@@ -191,7 +195,8 @@ class CsvConnector:
                 separator=self.delimiter,
                 has_header=self.has_header,
                 n_rows=self.sample_rows,
-                infer_schema_length=self.sample_rows,
+                infer_schema_length=None,
+                null_values=list(self.null_values) or None,
             )
             renames = header_renames(path, self.delimiter, self.has_header)
             if renames:
@@ -316,11 +321,13 @@ class CsvSession:
         schema_name: str = "public",
         delimiter: str = ",",
         has_header: bool = True,
+        null_values: Sequence[str] = CSV_DEFAULT_NULL_VALUES,
     ) -> None:
         self.connection_string = connection_string
         self.schema_name = schema_name
         self.delimiter = delimiter
         self.has_header = has_header
+        self.null_values = tuple(null_values)
         self.directory = resolve_source_directory(connection_string)
 
     def _resolve(self, table: str) -> Path:
@@ -334,6 +341,7 @@ class CsvSession:
             str(self._resolve(table)),
             delimiter=self.delimiter,
             has_header=self.has_header,
+            null_values=self.null_values,
         )
 
     def count_rows(
@@ -365,8 +373,24 @@ class CsvSession:
         src = self._resolve(table)
         out_path = Path(out_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src, out_path)
-        return self._reader(table).row_count()
+        # Preserve source lexemes (e.g. a zero-padded code) instead of
+        # serializing inferred numeric values. Normalize configured NULL markers
+        # to empty fields and emit the session contract's comma-separated CSV.
+        frame = pl.read_csv(
+            str(src),
+            separator=self.delimiter,
+            has_header=self.has_header,
+            infer_schema_length=0,
+            null_values=list(self.null_values) or None,
+        )
+        if self.has_header:
+            renames = header_renames(src, self.delimiter, True)
+        else:
+            renames = {name: str(i) for i, name in enumerate(frame.columns)}
+        if renames:
+            frame = frame.rename(renames)
+        frame.write_csv(out_path, include_header=header, null_value="")
+        return frame.height
 
     def close(self) -> None:
         return None
