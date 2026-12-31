@@ -809,6 +809,47 @@ projection — the whole core (Phases 0–5) landed together in the first releas
     and Turtle and R2RML are byte-identical. arango-schema-analyzer has the same fix
     (its PR #79). Open PR #49 (OWL import) needs one test updated when it rebases.
 
+- **v0.21.0** — **fingerprints ignore versions, `\N` in a CSV is NULL, and read-only logins get
+  their keys or a warning.** A minor version because fingerprints and CSV types change. r2g and
+  AOE pin `<0.19.0` and move only when they widen their range (r2g-arango#209,
+  arango-ontoextract#78, now to `<0.22.0`). Two of step 4's four issues in "Open issues, in
+  order".
+  - *A fingerprint no longer includes the source's version* (#45, PR #151). Upgrading DuckDB,
+    SQLite, a database server or dbt used to change it with the schema untouched. The version
+    is still recorded in the snapshot's `source`. **Every fingerprint from a source that
+    records a version changes once**: all the live and embedded databases, dbt and OSI. CSV
+    records none, so it is unaffected by this.
+  - *What the upgrade does to `--prior-run`* (and the tool contract's `previousAnalysis`). The
+    first run against a bundle from 0.20.1 or earlier sees a changed schema, so it does not
+    carry the earlier `validTime` forward: the date comes from the catalog, or is the time of
+    the run. Later runs carry dates forward as before. To keep the earlier date, load the
+    saved physical snapshot, recompute its fingerprint with 0.21.0's
+    `fingerprint_physical_schema`, and put that in the old bundle's
+    `metadata.physicalSchemaFingerprint` before the first run.
+  - *`\N` in a CSV is NULL everywhere* (#103, PR #152): in introspection, row reads, exports
+    and foreign-key sampling, where until now only the sampler read it so. A nullable integer
+    column is typed `integer`, not `text`. `--null-value` (repeatable) or
+    `source_params.null_values` replaces the marker; an empty `null_values` list keeps `\N`
+    as text.
+  - *CSV types come from the whole file* (PR #152), not its first rows, so a value far down no
+    longer makes a later read fail. Types and fingerprints can change where a late value
+    differs from the first rows. Reading costs more: on a 315 MB file, introspection went from
+    0.03 to 1.1 s, a row count from 0.01 to 1.1 s, and an export's peak memory from about 350
+    to 980 MB.
+  - *A read-only Postgres login sees primary keys and `UNIQUE` constraints* (PR #154). They
+    are read from `pg_constraint`; `information_schema` hides them from a login with only
+    `SELECT`. That login's fingerprint changes, and its analysis can too. The owner's schema
+    is the same, except that a foreign key sharing its name with a key on another table no
+    longer adds its column to that key.
+  - *A SQL Server login that cannot read `CHECK` and default definitions is told so* (#157, PR
+    #158): one `mssql_definitions_hidden` warning with the counts, some table names and the
+    grant that shows them. No output change. A table under `DENY VIEW DEFINITION` is still
+    missing without a warning.
+  - *The BigQuery target moves to 0.22.0.*
+  Verified: pytest 1828 passed, 92 skipped (CI extras plus `taxonomy`); ruff clean; mypy
+  clean; build and `twine check --strict` pass; the wheel installs and runs in a clean
+  environment.
+
 - **v0.20.1** — **three follow-ups from 0.20.0, and a dependency floor.** A patch version:
   no public API changes. Schema fingerprints are unchanged; the analysis bundle changes only
   where key profiling now proposes a different key.
@@ -1025,7 +1066,7 @@ Planned next:
   `mcp.server.fastmcp` in favour of a new `MCPServer` API (FastMCP moved to its own package).
   `mcp_server.py` targets the 1.x FastMCP API. Porting it is a contained piece of work; until
   then the pin is what keeps the extra installable.
-- **v0.21.0 (target; was v0.20.0 until the key discovery release took that one, v0.19.0 until the foreign-key guesses release took that one,
+- **v0.22.0 (target; was v0.21.0 until the version-free fingerprints release took that one, v0.20.0 until the key discovery release took that one, v0.19.0 until the foreign-key guesses release took that one,
   v0.18.0 until the DuckDB and Databricks sessions release took that
   one, v0.17.0 until the OWL import release took that one, v0.16.0 until
   the credential-masking release took that one, v0.15.0
@@ -1141,8 +1182,9 @@ Planned next:
      Each needs a live run; SQL Server is never run in CI. This is what lets CDF replace its
      hand-written CRM key file. #59 item 3 (Postgres reusing DuckDB's SQL) saves about as
      much code as it adds; close it.
-  4. **Shared-output changes, in one coordinated minor release** after ASA and AOE agree on
-     the shape:
+  4. **Shared-output changes, in a coordinated minor release** after ASA and AOE agree on
+     the shape. #45 and #103 change no shape and were released in 0.21.0; #41 and #98 are
+     left:
      [#41](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/41)
      (comments and `CHECK` value lists in the conceptual schema and OWL),
      [#45](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/45)
@@ -1163,8 +1205,8 @@ Planned next:
      [#14](https://github.com/arango-solutions-org/relational-schema-analyzer/issues/14) each
      need step 2's measurement first.
 
-  Steps 2 and 3 took 0.19.0 and 0.20.0, so BigQuery's target is now 0.21.0; it keeps that
-  only if it ships before step 4.
+  Steps 2 and 3 took 0.19.0 and 0.20.0, and the first half of step 4 took 0.21.0, so
+  BigQuery's target is now 0.22.0; it keeps that only if it ships before the rest of step 4.
 - **Deferred findings, recorded so they survive the session that found them.** All came
   from reading [HelixDB/helix-foundry](https://github.com/HelixDB/helix-foundry) (October
   2026), which solves the same inference problem with the data already copied onto the

@@ -34,7 +34,7 @@ flowchart TD
 
 ## Status
 
-Active development — **v0.20.1 on [PyPI](https://pypi.org/project/relational-schema-analyzer/)**
+Active development — **v0.21.0 on [PyPI](https://pypi.org/project/relational-schema-analyzer/)**
 (`pip install relational-schema-analyzer`). All core phases (0–5) are implemented: the
 physical core (connectors, types, FK inference) extracted from `r2g`; a deterministic
 conceptual baseline that emits a contract-valid `{conceptualSchema, physicalMapping, metadata}`
@@ -251,7 +251,7 @@ in `extra['osiName']`; Ossie's logical `datatype` maps to a type, and without on
 degrade to `temporal` for `is_time` fields and `string` otherwise). The `osi` source needs
 PyYAML: `pip install 'relational-schema-analyzer[osi]'`.
 
-**CSV NULL markers and type inference (next minor release).** For CSV sources the
+**CSV NULL markers and type inference (since 0.21.0).** For CSV sources the
 default `\N` marker is interpreted as NULL during introspection, row reads and
 foreign-key sampling. To replace it, repeat `--null-value MARKER` on the CLI or
 provide `source_params.null_values` (string or list, with an empty list keeping

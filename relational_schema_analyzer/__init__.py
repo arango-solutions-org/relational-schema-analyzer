@@ -15,7 +15,7 @@ from __future__ import annotations
 
 # Defined before the submodule imports below because ``analyzer``/``metadata``
 # read ``relational_schema_analyzer.__version__`` at import time.
-__version__ = "0.20.1"
+__version__ = "0.21.0"
 
 from .analyzer import Analysis, RelationalSchemaAnalyzer
 from .bitemporal import (

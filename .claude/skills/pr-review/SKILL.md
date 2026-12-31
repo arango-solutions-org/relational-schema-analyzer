@@ -57,7 +57,7 @@ Re-run before you post.
   `docs/IMPLEMENTATION-PLAN.md` plus the release commit message.
 - **Releases** (`docs/RELEASING.md`): a `v*` tag push publishes, and only the
   ArthurKeen copy publishes. Version numbers are planned: BigQuery's target is
-  under "Planned next" in `docs/IMPLEMENTATION-PLAN.md` (**0.21.0** as of 0.20.0;
+  under "Planned next" in `docs/IMPLEMENTATION-PLAN.md` (**0.22.0** as of 0.21.0;
   `docs/PLAN-bigquery.md` keeps the history). Never push a tag as part of a review.
 - **Downstream.** r2g pins RSA to a minor-version band (`>=0.17.0,<0.19.0` as
   of 0.20.0's release; check r2g's `pyproject.toml`) and
