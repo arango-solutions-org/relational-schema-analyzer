@@ -76,6 +76,11 @@ schema is never reported as `catalog`-dated when one of its tables is only `obse
 
 ### 2.3 The safety rule that uses the fingerprint
 
+All sources retain their reported server, library, or tool version in source provenance but
+exclude `server_version` from `physicalSchemaFingerprint`. A version upgrade alone does
+not indicate structural drift. Existing snapshots that hashed a non-null version will record
+a one-time fingerprint change when compared with a newly generated snapshot.
+
 A catalog timestamp is trusted as `valid_from` **only when the fingerprint changed**
 relative to the supplied prior run. If the fingerprint is unchanged, the catalog
 timestamp moved for a non-DDL reason (Snowflake DML, MySQL statistics) and the prior
